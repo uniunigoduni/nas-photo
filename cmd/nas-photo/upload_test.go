@@ -150,7 +150,7 @@ func TestReceiveUploadFileAcceptsExactBodyWithoutLoadingItAll(t *testing.T) {
 	if err := saveUploadBatch(batch); err != nil {
 		t.Fatal(err)
 	}
-	request := httptest.NewRequest(http.MethodPut, "/api/uploads/batches/"+batch.ID+"/files/0", strings.NewReader("abc"))
+	request := httptest.NewRequest(http.MethodPut, "/api/uploads/batches/"+batch.ID+"/files/0", strings.NewReader("\xff\xd8\xff"))
 	response := httptest.NewRecorder()
 	(&app{}).receiveUploadFile(response, request, batch.ID, 0)
 	if response.Code != http.StatusOK {

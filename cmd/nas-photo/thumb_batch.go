@@ -52,10 +52,6 @@ func (a *app) readOrGenerateThumbnailBytes(it Item, key string) ([]byte, bool) {
 //   [uint16 BE idLen][id UTF-8 bytes][uint32 BE dataLen][jpeg bytes]
 // A dataLen of 0 indicates the thumbnail was unavailable for that ID.
 func (a *app) thumbnailBatch(w http.ResponseWriter, r *http.Request) {
-	if _, err := r.Cookie("nas_photo_session"); err != nil {
-		http.Error(w, "login required", http.StatusUnauthorized)
-		return
-	}
 	if !a.authed(w, r) {
 		return
 	}

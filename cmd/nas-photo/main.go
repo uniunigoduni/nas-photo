@@ -246,6 +246,7 @@ type app struct {
 	thumbCacheOnce           sync.Once
 	thumbCache               *thumbLRU
 	thumbFlight              thumbSingleflight
+	authLimit                authRateLimiter
 }
 
 func (a *app) getThumbCache() *thumbLRU {
@@ -769,7 +770,9 @@ func (a *app) routes(m *http.ServeMux) {
 func (a *app) security(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "same-origin")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			w.Header().Set("Cache-Control", "no-store")
 		}
@@ -828,6 +831,10 @@ func verify(encoded, p string) bool {
 	return subtle.ConstantTimeCompare(got, want) == 1
 }
 func (a *app) setup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	if a.st.ready() {
 		http.Error(w, "already configured", 409)
 		return
@@ -867,10 +874,20 @@ func (a *app) setup(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not save settings", 500)
 		return
 	}
-	a.newSession(w)
+	a.newSession(w, r)
 	jsonOut(w, map[string]bool{"ok": true})
 }
 func (a *app) login(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	ip := clientIP(r)
+	now := time.Now()
+	if allowed, retryAfter := a.authLimit.check(ip, now); !allowed {
+		writeRateLimited(w, retryAfter)
+		return
+	}
 	var x struct{ Password string }
 	if body(r, &x) != nil {
 		http.Error(w, "invalid credentials", 401)
@@ -880,30 +897,34 @@ func (a *app) login(w http.ResponseWriter, r *http.Request) {
 	encoded := a.st.Password
 	a.st.mu.RUnlock()
 	if encoded == "" {
+		a.authLimit.recordFailure(ip, now)
 		http.Error(w, "invalid credentials", 401)
 		return
 	}
-	ok := verify(encoded, x.Password)
+	ok := verifyWithLimit(encoded, x.Password)
 	if !ok {
+		a.authLimit.recordFailure(ip, now)
 		time.Sleep(300 * time.Millisecond)
 		http.Error(w, "invalid credentials", 401)
 		return
 	}
-	a.newSession(w)
+	a.authLimit.reset(ip)
+	a.newSession(w, r)
 	jsonOut(w, map[string]bool{"ok": true})
 }
-func (a *app) newSession(w http.ResponseWriter) {
+func (a *app) newSession(w http.ResponseWriter, r *http.Request) {
 	b := make([]byte, 32)
 	rand.Read(b)
 	t := base64.RawURLEncoding.EncodeToString(b)
 	a.sessionMu.Lock()
 	a.sessions[t] = time.Now().Add(24 * time.Hour)
 	a.sessionMu.Unlock()
-	http.SetCookie(w, &http.Cookie{Name: "nas_photo_session", Value: t, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: 86400})
+	http.SetCookie(w, &http.Cookie{Name: "nas_photo_session", Value: t, Path: "/", HttpOnly: true, Secure: isHTTPSRequest(r), SameSite: http.SameSiteLaxMode, MaxAge: 86400})
 }
 func (a *app) authed(w http.ResponseWriter, r *http.Request) bool {
 	c, e := r.Cookie("nas_photo_session")
 	if e != nil {
+		http.Error(w, "login required", http.StatusUnauthorized)
 		return false
 	}
 	now := time.Now()
@@ -924,12 +945,16 @@ func (a *app) authed(w http.ResponseWriter, r *http.Request) bool {
 	return ok
 }
 func (a *app) logout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	if c, e := r.Cookie("nas_photo_session"); e == nil {
 		a.sessionMu.Lock()
 		delete(a.sessions, c.Value)
 		a.sessionMu.Unlock()
 	}
-	http.SetCookie(w, &http.Cookie{Name: "nas_photo_session", Value: "", Path: "/", MaxAge: -1, HttpOnly: true})
+	http.SetCookie(w, &http.Cookie{Name: "nas_photo_session", Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: isHTTPSRequest(r), SameSite: http.SameSiteLaxMode})
 	jsonOut(w, map[string]bool{"ok": true})
 }
 func (a *app) me(w http.ResponseWriter, r *http.Request) {
@@ -955,14 +980,7 @@ func (a *app) validRoots(paths []string) ([]Root, error) {
 		if resolved, err := filepath.EvalSymlinks(q); err == nil && isTrashPath(resolved) {
 			return nil, errors.New("the trash folder cannot be selected")
 		}
-		good := false
-		for _, base := range a.allowed {
-			rel, e := filepath.Rel(base, q)
-			if e == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-				good = true
-			}
-		}
-		if !good {
+		if _, ok := a.isWithinAllowedRoots(q); !ok {
 			return nil, fmt.Errorf("folder is outside allowed roots")
 		}
 		info, e := os.Stat(q)
@@ -1009,9 +1027,9 @@ func (a *app) browse(w http.ResponseWriter, r *http.Request) {
 		jsonOut(w, map[string]any{"path": "", "parent": "", "folders": a.allowed})
 		return
 	}
-	q, e := filepath.Abs(p)
-	if e != nil {
-		http.Error(w, "bad path", 400)
+	q, ok := a.isWithinAllowedRoots(p)
+	if !ok {
+		http.Error(w, "folder is outside allowed roots", http.StatusForbidden)
 		return
 	}
 	entries, e := os.ReadDir(q)
@@ -1022,12 +1040,17 @@ func (a *app) browse(w http.ResponseWriter, r *http.Request) {
 	dirs := []string{}
 	for _, x := range entries {
 		if x.IsDir() {
-			dirs = append(dirs, filepath.Join(q, x.Name()))
+			child := filepath.Join(q, x.Name())
+			if _, childOK := a.isWithinAllowedRoots(child); childOK {
+				dirs = append(dirs, child)
+			}
 		}
 	}
 	sort.Strings(dirs)
 	parent := filepath.Dir(q)
 	if parent == q {
+		parent = ""
+	} else if _, parentOK := a.isWithinAllowedRoots(parent); !parentOK {
 		parent = ""
 	}
 	jsonOut(w, map[string]any{"path": q, "parent": parent, "folders": dirs})
@@ -1498,6 +1521,10 @@ func (a *app) rescanAPI(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	started := a.beginScan()
 	if started {
 		go a.runScan(context.Background())
@@ -1821,6 +1848,10 @@ func (a *app) startThumbnailGeneration(w http.ResponseWriter, r *http.Request, r
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	a.scanMu.Lock()
 	if a.thumbnailCleaning {
 		a.scanMu.Unlock()
@@ -1844,6 +1875,10 @@ func (a *app) startThumbnailGeneration(w http.ResponseWriter, r *http.Request, r
 
 func (a *app) cleanupThumbnailsAPI(w http.ResponseWriter, r *http.Request) {
 	if !a.authed(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -2424,6 +2459,16 @@ func (a *app) reset(w http.ResponseWriter, r *http.Request) {
 	if !a.authed(w, r) {
 		return
 	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	ip := clientIP(r)
+	now := time.Now()
+	if allowed, retryAfter := a.authLimit.check(ip, now); !allowed {
+		writeRateLimited(w, retryAfter)
+		return
+	}
 	var x struct{ Password string }
 	if body(r, &x) != nil {
 		http.Error(w, "bad request", 400)
@@ -2432,10 +2477,13 @@ func (a *app) reset(w http.ResponseWriter, r *http.Request) {
 	a.st.mu.RLock()
 	encoded := a.st.Password
 	a.st.mu.RUnlock()
-	if !verify(encoded, x.Password) {
+	if !verifyWithLimit(encoded, x.Password) {
+		a.authLimit.recordFailure(ip, now)
+		time.Sleep(300 * time.Millisecond)
 		http.Error(w, "invalid password", 401)
 		return
 	}
+	a.authLimit.reset(ip)
 	a.libraryMu.Lock()
 	defer a.libraryMu.Unlock()
 	a.st.mu.Lock()
