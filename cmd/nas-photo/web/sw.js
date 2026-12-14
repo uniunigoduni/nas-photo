@@ -15,7 +15,7 @@ async function trimThumbCache(cache){
   await Promise.all(keys.slice(0,excess).map(key=>cache.delete(key)));
 }
 
-self.addEventListener('install',event=>event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(SHELL))));
+self.addEventListener('install',event=>{self.skipWaiting();event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(SHELL)));});
 self.addEventListener('activate',event=>event.waitUntil(
   caches.keys().then(keys=>Promise.all(keys.filter(key=>key!==CACHE&&key!==THUMB_CACHE).map(key=>caches.delete(key))))
     .then(()=>self.clients.claim())
@@ -45,18 +45,15 @@ self.addEventListener('fetch',event=>{
   if(url.pathname.startsWith('/api/'))return;
   if(event.request.mode==='navigate'){
     event.respondWith(caches.open(CACHE).then(async cache=>{
-      const cached=await cache.match('/index.html');
-      const network=fetch(event.request).then(response=>{
+      try{
+        const response=await fetch(event.request);
         if(isCacheableResponse(response)){
-          cache.put('/index.html',response.clone());
+          event.waitUntil(cache.put('/index.html',response.clone()));
         }
         return response;
-      });
-      if(cached){
-        event.waitUntil(network.catch(()=>{}));
-        return cached;
+      }catch{
+        return (await cache.match('/index.html'))||Response.error();
       }
-      return network.catch(()=>cache.match('/index.html'));
     }));
     return;
   }

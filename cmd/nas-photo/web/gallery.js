@@ -69,6 +69,7 @@ async function showGallery({seeded = false, initialViewState = null} = {}) {
   state.scanWatch = {scan: false, thumbnails: false, cleanup: false};
   state.galleryObserver?.disconnect();
   state.galleryObserver = null;
+  disconnectBatchThumbObserver();
   cancelAnimationFrame(state.galleryRenderFrame);
   state.galleryRenderFrame = 0;
   state.galleryRiverGeometry = null;
@@ -366,8 +367,17 @@ function galleryAspectRatio(item) {
 
 const BATCH_THUMB_CACHE_MAX = 2000;
 const BATCH_THUMB_CHUNK_SIZE = 48;
+const BATCH_THUMB_MAX_CONCURRENT = 3;
+const BATCH_THUMB_PRUNE_INTERVAL = 64;
 const batchThumbCache = new Map();
 const batchThumbInFlight = new Map();
+const staleBatchBlobUrls = new Set();
+const batchThumbQueueHigh = [];
+const batchThumbQueueRest = [];
+let batchThumbActiveStreams = 0;
+let batchThumbDrainScheduled = false;
+let batchThumbAddsSincePrune = 0;
+let batchThumbObserver = null;
 
 function supportsBatchThumbnails() {
   return typeof fetch === 'function' &&
@@ -378,38 +388,88 @@ function supportsBatchThumbnails() {
     /^https?:$/.test(location.protocol);
 }
 
-function isBlobUrlInUse(url) {
-  if (!url || typeof document === 'undefined') return false;
+function collectInUseBlobUrls() {
+  const inUse = new Set();
+  if (typeof document === 'undefined') return inUse;
   const imgs = document.querySelectorAll('img[src^="blob:"]');
   for (let i = 0; i < imgs.length; i += 1) {
-    if (imgs[i].getAttribute('src') === url) return true;
+    const srcAttr = imgs[i].getAttribute('src');
+    if (srcAttr) inUse.add(srcAttr);
   }
-  return false;
+  return inUse;
 }
 
-function setBatchThumbCache(key, objectUrl) {
-  const prev = batchThumbCache.get(key);
-  if (prev && prev !== objectUrl && !isBlobUrlInUse(prev)) {
-    try { URL.revokeObjectURL(prev); } catch {}
+function pruneBatchThumbCache(protectedKey = '') {
+  batchThumbAddsSincePrune = 0;
+  if (batchThumbCache.size <= BATCH_THUMB_CACHE_MAX && staleBatchBlobUrls.size === 0) return;
+  const inUse = collectInUseBlobUrls();
+  if (staleBatchBlobUrls.size > 0) {
+    for (const url of staleBatchBlobUrls) {
+      if (!inUse.has(url)) {
+        staleBatchBlobUrls.delete(url);
+        try { URL.revokeObjectURL(url); } catch {}
+      }
+    }
   }
-  batchThumbCache.delete(key);
-  batchThumbCache.set(key, objectUrl);
   if (batchThumbCache.size > BATCH_THUMB_CACHE_MAX) {
     for (const [k, u] of batchThumbCache) {
       if (batchThumbCache.size <= BATCH_THUMB_CACHE_MAX) break;
-      if (k === key || isBlobUrlInUse(u)) continue;
+      if (k === protectedKey || inUse.has(u)) continue;
       batchThumbCache.delete(k);
       try { URL.revokeObjectURL(u); } catch {}
     }
   }
 }
 
+function setBatchThumbCache(key, objectUrl) {
+  const prev = batchThumbCache.get(key);
+  if (prev && prev !== objectUrl) {
+    staleBatchBlobUrls.add(prev);
+  }
+  batchThumbCache.delete(key);
+  batchThumbCache.set(key, objectUrl);
+  batchThumbAddsSincePrune += 1;
+  if ((batchThumbCache.size > BATCH_THUMB_CACHE_MAX || staleBatchBlobUrls.size >= BATCH_THUMB_PRUNE_INTERVAL) &&
+      batchThumbAddsSincePrune >= BATCH_THUMB_PRUNE_INTERVAL) {
+    pruneBatchThumbCache(key);
+  }
+}
+
+function disconnectBatchThumbObserver() {
+  batchThumbObserver?.disconnect();
+  batchThumbObserver = null;
+}
+
+function ensureBatchThumbObserver() {
+  if (batchThumbObserver || typeof IntersectionObserver !== 'function') return batchThumbObserver;
+  batchThumbObserver = new IntersectionObserver(entries => {
+    const visibleTiles = [];
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (!entry.isIntersecting) continue;
+      const tile = entry.target;
+      batchThumbObserver?.unobserve(tile);
+      if (tile.isConnected) visibleTiles.push(tile);
+    }
+    if (visibleTiles.length) enqueueBatchThumbTiles(visibleTiles);
+  }, {rootMargin: '600px 0px'});
+  return batchThumbObserver;
+}
+
 function clearBatchThumbCache() {
   for (const url of batchThumbCache.values()) {
     try { URL.revokeObjectURL(url); } catch {}
   }
+  for (const url of staleBatchBlobUrls) {
+    try { URL.revokeObjectURL(url); } catch {}
+  }
   batchThumbCache.clear();
+  staleBatchBlobUrls.clear();
   batchThumbInFlight.clear();
+  batchThumbQueueHigh.length = 0;
+  batchThumbQueueRest.length = 0;
+  batchThumbAddsSincePrune = 0;
+  disconnectBatchThumbObserver();
 }
 if (typeof window === 'object') {
   window.clearBatchThumbCache = clearBatchThumbCache;
@@ -453,6 +513,7 @@ async function streamThumbnailBatchChunk(entries) {
       applyBatchThumbToLiveTiles(entry.id, entry.tile, '', entry.thumb);
     }
   };
+  batchThumbActiveStreams += 1;
   try {
     const res = await fetch(`/api/thumbnails/batch?ids=${encodeURIComponent(ids.join(','))}&g=${gen}`, {credentials: 'same-origin'});
     if (!res.ok || !res.body) {
@@ -506,13 +567,55 @@ async function streamThumbnailBatchChunk(entries) {
     fallbackAll();
   } catch {
     fallbackAll();
+  } finally {
+    batchThumbActiveStreams = Math.max(0, batchThumbActiveStreams - 1);
+    scheduleBatchThumbDrain();
   }
 }
 
-function fetchBatchThumbnails(tiles) {
+function dequeueBatchThumbChunk() {
+  const chunk = [];
+  const takeFrom = queue => {
+    while (queue.length && chunk.length < BATCH_THUMB_CHUNK_SIZE) {
+      const entry = queue.shift();
+      if (!entry) continue;
+      const cached = batchThumbCache.get(entry.thumb);
+      if (cached) {
+        batchThumbInFlight.delete(entry.id);
+        applyBatchThumbToLiveTiles(entry.id, entry.tile, cached, entry.thumb);
+        continue;
+      }
+      if (entry.tile && entry.tile.isConnected === false) {
+        batchThumbInFlight.delete(entry.id);
+        continue;
+      }
+      chunk.push(entry);
+    }
+  };
+  takeFrom(batchThumbQueueHigh);
+  if (chunk.length < BATCH_THUMB_CHUNK_SIZE) takeFrom(batchThumbQueueRest);
+  return chunk;
+}
+
+function drainBatchThumbQueue() {
+  batchThumbDrainScheduled = false;
+  while (batchThumbActiveStreams < BATCH_THUMB_MAX_CONCURRENT &&
+      (batchThumbQueueHigh.length > 0 || batchThumbQueueRest.length > 0)) {
+    const chunk = dequeueBatchThumbChunk();
+    if (!chunk.length) break;
+    void streamThumbnailBatchChunk(chunk);
+  }
+}
+
+function scheduleBatchThumbDrain() {
+  if (batchThumbDrainScheduled) return;
+  if (batchThumbQueueHigh.length === 0 && batchThumbQueueRest.length === 0) return;
+  batchThumbDrainScheduled = true;
+  Promise.resolve().then(drainBatchThumbQueue);
+}
+
+function enqueueBatchThumbTiles(tiles) {
   if (!supportsBatchThumbnails() || !tiles || !tiles.length) return;
-  const high = [];
-  const rest = [];
   for (let i = 0; i < tiles.length; i += 1) {
     const tile = tiles[i];
     const img = tile?.querySelector?.('img[data-batch-thumb-src]');
@@ -528,13 +631,34 @@ function fetchBatchThumbnails(tiles) {
     if (batchThumbInFlight.has(id)) continue;
     batchThumbInFlight.set(id, thumb);
     const entry = {id, tile, thumb};
-    if (img.getAttribute('fetchpriority') === 'high') high.push(entry);
-    else rest.push(entry);
+    if (img.getAttribute('fetchpriority') === 'high') batchThumbQueueHigh.push(entry);
+    else batchThumbQueueRest.push(entry);
   }
-  const ordered = high.concat(rest);
-  for (let i = 0; i < ordered.length; i += BATCH_THUMB_CHUNK_SIZE) {
-    void streamThumbnailBatchChunk(ordered.slice(i, i + BATCH_THUMB_CHUNK_SIZE));
+  scheduleBatchThumbDrain();
+}
+
+function fetchBatchThumbnails(tiles) {
+  if (!supportsBatchThumbnails() || !tiles || !tiles.length) return;
+  const immediate = [];
+  const lazyObserver = state.layout !== 'river' ? ensureBatchThumbObserver() : null;
+  for (let i = 0; i < tiles.length; i += 1) {
+    const tile = tiles[i];
+    const img = tile?.querySelector?.('img[data-batch-thumb-src]');
+    if (!img) continue;
+    const thumb = img.dataset.batchThumbSrc;
+    if (!thumb) continue;
+    const cached = batchThumbCache.get(thumb);
+    if (cached) {
+      applyBatchThumbToTile(tile, cached, thumb);
+      continue;
+    }
+    if (lazyObserver && img.getAttribute('fetchpriority') !== 'high') {
+      lazyObserver.observe(tile);
+    } else {
+      immediate.push(tile);
+    }
   }
+  if (immediate.length) enqueueBatchThumbTiles(immediate);
 }
 
 function tileHTML(item, highPriority = false) {
@@ -678,6 +802,7 @@ function bindGalleryThumbnails(gallery, tiles = null) {
 function updateRiverGallery(preserveAnchor = true) {
   const gallery = $('#gallery');
   if (!gallery || !window.NasPhotoLayout) return;
+  disconnectBatchThumbObserver();
   cancelAnimationFrame(state.galleryLayoutFrame);
   state.galleryLayoutFrame = 0;
   const ids = ensureItemIndex();
