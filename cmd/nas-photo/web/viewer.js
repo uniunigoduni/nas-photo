@@ -227,12 +227,24 @@ function animateGalleryPhoto(source, from, to, hiddenTarget = null, reverse = fa
   if (!source?.src || !from || !to) return false;
   activePhotoMorph?.cancel();
 
+  const tile = source.closest('.tile');
+  const fallbackSrc = tile?.dataset.thumbnailSource || '';
+  let ghostSrc = source.currentSrc || source.src;
+  if (ghostSrc.startsWith('blob:') && fallbackSrc) {
+    const liveBlob = typeof window.getLiveBatchThumbURL === 'function' ? window.getLiveBatchThumbURL(fallbackSrc) : '';
+    ghostSrc = liveBlob || fallbackSrc;
+  }
   const ghost = document.createElement('img');
   ghost.className = 'nas-photo-photo-morph';
   ghost.alt = '';
   ghost.draggable = false;
-  ghost.decoding = 'async';
-  ghost.src = source.currentSrc || source.src;
+  ghost.decoding = 'sync';
+  if (fallbackSrc) {
+    ghost.addEventListener('error', () => {
+      if (ghost.src !== fallbackSrc) ghost.src = fallbackSrc;
+    }, {once: true});
+  }
+  ghost.src = ghostSrc;
   const pixels = rect => ({
     left: `${rect.left}px`,
     top: `${rect.top}px`,
@@ -240,7 +252,6 @@ function animateGalleryPhoto(source, from, to, hiddenTarget = null, reverse = fa
     height: `${rect.height}px`
   });
   Object.assign(ghost.style, pixels(from));
-  const tile = source.closest('.tile');
   const tileRadius = tile ? getComputedStyle(tile).borderRadius : '0px';
   const fromRadius = reverse ? '0px' : tileRadius;
   const toRadius = reverse ? tileRadius : '0px';
