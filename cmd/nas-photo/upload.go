@@ -250,12 +250,18 @@ func (a *app) createUploadBatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	files := make([]uploadFile, 0, len(request.Files))
+	var totalBatchBytes int64
 	for i, file := range request.Files {
 		name, err := safeUploadName(file.Name)
 		if err != nil || kind(name) == "" || file.Size <= 0 {
 			http.Error(w, "unsupported upload file", http.StatusBadRequest)
 			return
 		}
+		if file.Size > uploadMaximumFileSize || totalBatchBytes+file.Size > uploadMaximumBatchBytes {
+			http.Error(w, "upload size exceeds limit", http.StatusRequestEntityTooLarge)
+			return
+		}
+		totalBatchBytes += file.Size
 		files = append(files, uploadFile{
 			Index: i, Name: name, SourcePath: cleanUploadSourcePath(file.SourcePath, name), Size: file.Size,
 		})
@@ -401,6 +407,7 @@ func (a *app) receiveUploadFile(w http.ResponseWriter, r *http.Request, batchID 
 
 	file := &batch.Files[index]
 	expectedSize := file.Size
+	expectedName := file.Name
 	partPath, receivingPath, err := uploadPartPaths(batch.ID, index)
 	if err != nil {
 		lock.Unlock()
@@ -461,6 +468,18 @@ func (a *app) receiveUploadFile(w http.ResponseWriter, r *http.Request, batchID 
 		}
 		lock.Unlock()
 		http.Error(w, "file upload was interrupted", http.StatusBadRequest)
+		return
+	}
+	if err := validateUploadedMediaMagic(uniqueReceiving, expectedName); err != nil {
+		_ = os.Remove(uniqueReceiving)
+		lock.Lock()
+		if latest, lerr := loadUploadBatch(batchID); lerr == nil {
+			latest.LastActivityAt = time.Now()
+			latest.Error = err.Error()
+			_ = saveUploadBatch(latest)
+		}
+		lock.Unlock()
+		http.Error(w, "unsupported media content", http.StatusBadRequest)
 		return
 	}
 	_ = os.Remove(partPath)
