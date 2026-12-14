@@ -143,6 +143,7 @@ const stored = JSON.parse(localStorage.getItem('nas-photo-preferences') || '{}')
 const state = {
   language: localStorage.getItem('nas-photo-language') || 'en',
   items: [],
+  itemIndexById: new Map(),
   total: 0,
   nextOffset: 0,
   sort: stored.sort || 'modified',
@@ -218,6 +219,12 @@ function savePreferences() {
   }));
 }
 
+function clearServiceWorkerThumbnails() {
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.controller?.postMessage({type: 'CLEAR_THUMBS'});
+  }
+}
+
 function mediaThumbnailURL(item) {
   const params = new URLSearchParams({v: mediaContentVersion(item)});
   if (state.thumbnailVersion) params.set('generation', String(state.thumbnailVersion));
@@ -229,10 +236,15 @@ function mediaContentVersion(item) {
 }
 
 async function api(path, options = {}) {
+  const hasBody = options.body !== undefined && options.body !== null;
+  const headers = {
+    ...(hasBody ? {'Content-Type': 'application/json'} : {}),
+    ...(options.headers || {})
+  };
   const response = await fetch(path, {
     credentials: 'same-origin',
-    headers: {'Content-Type': 'application/json', ...(options.headers || {})},
-    ...options
+    ...options,
+    headers
   });
   if (!response.ok) {
     const raw = (await response.text()).trim() || `HTTP ${response.status}`;
@@ -249,15 +261,50 @@ async function api(path, options = {}) {
     };
     throw new Error(knownErrors[raw] ? t(knownErrors[raw]) : raw);
   }
+  if (path === '/api/thumbnails/regenerate' || path === '/api/thumbnails/cleanup' ||
+      path === '/api/auth/logout' || path === '/api/settings/reset') {
+    clearServiceWorkerThumbnails();
+  }
   return response.status === 204 ? null : response.json();
+}
+
+function seedEmbeddedStateFromParent(viewState) {
+  if (!embeddedMode || !viewState || !window.parent || window.parent === window) return false;
+  try {
+    const parentState = window.parent.state;
+    if (!parentState || !Array.isArray(parentState.items) || !parentState.items.length) return false;
+    applyViewPreferences(viewState);
+    if (typeof queryString === 'function' && parentState.galleryQuery && parentState.galleryQuery !== queryString()) {
+      return false;
+    }
+    if (parentState.shortcuts) state.shortcuts = {...state.shortcuts, ...parentState.shortcuts};
+    state.items = parentState.items.slice();
+    state.total = Number(parentState.total) || state.items.length;
+    state.nextOffset = Number.isFinite(parentState.nextOffset) ? parentState.nextOffset : -1;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function boot() {
   clearTimeout(state.pollTimer);
-  const status = await api('/api/bootstrap/status');
+  if (embeddedMode) {
+    const viewState = readEmbeddedViewState();
+    if (viewState && seedEmbeddedStateFromParent(viewState)) {
+      await showInitialGallery({seeded: true, viewState});
+      return;
+    }
+  }
+  const [statusResult, meResult] = await Promise.allSettled([
+    api('/api/bootstrap/status'),
+    api('/api/auth/me')
+  ]);
+  if (statusResult.status === 'rejected') throw statusResult.reason;
+  const status = statusResult.value;
   if (status.setupRequired) return showPasswordSetup();
+  if (meResult.status === 'rejected') return showLogin(status.foldersRequired);
   try {
-    await api('/api/auth/me');
     if (status.foldersRequired) return showFolderSetup();
     await loadSettings();
     await showInitialGallery();
@@ -267,13 +314,21 @@ async function boot() {
   }
 }
 
-async function showInitialGallery() {
-  const viewState = readEmbeddedViewState();
-  applyViewPreferences(viewState);
-  await showGallery();
-  if (viewState) await restoreViewState(viewState);
-  else if (embeddedMode && initialMediaId) await openInitialMedia();
-  state.viewReady = true;
+async function showInitialGallery({seeded = false, viewState = readEmbeddedViewState()} = {}) {
+  if (!seeded) applyViewPreferences(viewState);
+  const openingMedia = Boolean(viewState?.media || (embeddedMode && initialMediaId));
+  if (openingMedia) document.documentElement.classList.add('embedded-opening-viewer');
+  try {
+    await showGallery({seeded, initialViewState: viewState});
+    const alreadyRestored = seeded && viewState?.media && state.viewer[0] === viewState.media;
+    if (!alreadyRestored) {
+      if (viewState) await restoreViewState(viewState);
+      else if (embeddedMode && initialMediaId) await openInitialMedia();
+    }
+  } finally {
+    document.documentElement.classList.remove('embedded-opening-viewer');
+    state.viewReady = true;
+  }
 }
 
 async function openInitialMedia() {

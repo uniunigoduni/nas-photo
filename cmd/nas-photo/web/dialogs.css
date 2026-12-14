@@ -39,6 +39,8 @@
   display: flex;
   align-items: center;
   gap: .5rem;
+  min-width: 0;
+  max-width: 100%;
   padding: .55rem;
   border-radius: 11px;
   background: var(--nas-color-surface-container-high, #0e1628);
@@ -46,10 +48,15 @@
 }
 
 .root code {
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  white-space: normal;
+}
+
+.root m3e-button {
+  flex: 0 0 auto;
 }
 
 kbd {
@@ -181,7 +188,9 @@ m3e-dialog.settings-dialog {
 
 .settings-root-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: .75rem;
+  min-width: 0;
 }
 
 .settings-dialog-item {
@@ -326,4 +335,25 @@ m3e-dialog.settings-dialog {
     --m3e-dialog-min-width: calc(100vw - 2rem);
     --m3e-dialog-max-width: calc(100vw - 2rem);
   }
+}
+
+.toolbar-popup[popover] .dialog-shell-actions:empty {
+  display: none;
+}
+.toolbar-popup[popover].settings-wide-submenu {
+  max-width: calc(100vw - 20px);
+}
+.settings-dialog-item[data-submenu-open="1"] {
+  --m3e-tonal-button-container-color: var(--nas-color-primary-container, #2d3f66);
+  --m3e-tonal-button-label-text-color: var(--nas-color-on-primary-container, #fff);
+}
+
+.toolbar-popup[popover] .dialog-shell-header.has-header-action {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+}
+.toolbar-popup[popover] .dialog-shell-header .header-save-action {
+  flex: 0 0 auto;
 }

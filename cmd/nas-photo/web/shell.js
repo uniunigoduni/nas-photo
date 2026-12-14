@@ -131,6 +131,7 @@ function showLogin(foldersRequired = false, notice = '') {
 
 async function loadSettings() {
   const settings = await api('/api/settings');
+  if (typeof cachedSettingsData !== 'undefined') cachedSettingsData = settings;
   state.shortcuts = {...state.shortcuts, ...(settings.shortcuts || {})};
 }
 

@@ -122,7 +122,19 @@ function restoreViewerVideo(snapshot) {
 
 function pauseSplitVideos() {
   $$('.split-window').forEach(frame => {
-    frame.contentDocument?.querySelectorAll('video').forEach(video => video.pause());
+    const doc = frame.contentDocument;
+    if (!doc) return;
+    if (typeof releaseViewerMedia === 'function') {
+      releaseViewerMedia(doc);
+    } else {
+      doc.querySelectorAll('video').forEach(video => {
+        try {
+          video.pause();
+          video.removeAttribute('src');
+          video.load();
+        } catch {}
+      });
+    }
   });
 }
 

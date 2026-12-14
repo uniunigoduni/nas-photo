@@ -47,7 +47,7 @@
   background: var(--nas-color-surface-container-high);
   color: var(--nas-color-on-surface);
   box-shadow: var(--nas-elevation-level3);
-  backdrop-filter: blur(10px);
+  contain: layout style;
 }
 
 .upload-status-head {

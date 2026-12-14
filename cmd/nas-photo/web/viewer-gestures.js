@@ -57,15 +57,7 @@ function bindSwipe(pane, index) {
     if (gestureFrame) cancelAnimationFrame(gestureFrame);
     if (gestureFrame || pendingOffset !== null || pendingZoom) paintPending();
   };
-  const readOffset = () => {
-    const transform = getComputedStyle(track).transform;
-    if (!transform || transform === 'none') return 0;
-    try {
-      return new DOMMatrixReadOnly(transform).m41 + pane.clientWidth;
-    } catch {
-      return displayedOffset;
-    }
-  };
+  const readOffset = () => displayedOffset;
   const stopTrackSpring = () => {
     trackSpringCancel?.();
     trackSpringCancel = null;
@@ -158,12 +150,12 @@ function bindSwipe(pane, index) {
       : rawScale > MAX_IMAGE_ZOOM
       ? MAX_IMAGE_ZOOM + (rawScale - MAX_IMAGE_ZOOM) * GESTURE_UPPER_ZOOM_FRICTION
       : rawScale;
-    const rect = pane.getBoundingClientRect();
-    const centerX = rect.left + rect.width / 2;
-    const centerY = rect.top + rect.height / 2;
+    const geom = getPaneGeometry(pane);
+    const centerX = geom.left + geom.width / 2;
+    const centerY = geom.top + geom.height / 2;
     const contentX = (pinchStart.midpoint.x - centerX - pinchStart.zoom.x) / pinchStart.zoom.scale;
     const contentY = (pinchStart.midpoint.y - centerY - pinchStart.zoom.y) / pinchStart.zoom.scale;
-    const bounds = imageZoomBounds(pane, image, scale);
+    const bounds = imageZoomBounds(pane, image, scale, geom);
     queueZoom({
       scale,
       x: resistBound(middle.x - centerX - contentX * scale, bounds.x),
@@ -214,7 +206,8 @@ function bindSwipe(pane, index) {
     });
     pane.addEventListener('wheel', event => {
       if (pointers.size || event.target.closest('.controls, button, m3e-button, m3e-icon-button, video')) return;
-      const delta = normalizedWheelDelta(event, pane);
+      const geom = getPaneGeometry(pane);
+      const delta = normalizedWheelDelta(event, pane, geom);
       if (!delta) return;
       event.preventDefault();
       flushPaint();
@@ -225,7 +218,7 @@ function bindSwipe(pane, index) {
       state.zoomAnimationCancel[index] = null;
       const current = state.zoom[index];
       const targetScale = clampValue(current.scale * Math.exp(-delta * WHEEL_ZOOM_SENSITIVITY), 1, MAX_IMAGE_ZOOM);
-      queueZoom(imageZoomAtPoint(pane, image, current, targetScale, event.clientX, event.clientY));
+      queueZoom(imageZoomAtPoint(pane, image, current, targetScale, event.clientX, event.clientY, geom));
     }, {passive:false});
   }
 
@@ -235,6 +228,7 @@ function bindSwipe(pane, index) {
     if (event.button !== 0 || !media || (!continuingSettle && !media.closest('.swipe-slide-current'))) return;
     const video = event.target.closest('video');
     if (video && event.clientY >= video.getBoundingClientRect().bottom - 64) return;
+    getPaneGeometry(pane, true);
     flushPaint();
     if (continuingSettle) {
       displayedOffset = readOffset();
@@ -277,7 +271,7 @@ function bindSwipe(pane, index) {
       if (Math.hypot(dx, dy) < GESTURE_AXIS_HYSTERESIS) return;
       dragAxis = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y';
       if (image && state.zoom[index].scale > 1.001) {
-        const bounds = imageZoomBounds(pane, image, state.zoom[index].scale);
+        const bounds = imageZoomBounds(pane, image, state.zoom[index].scale, getPaneGeometry(pane));
         const touchLike = event.pointerType !== 'mouse';
         const canSwipeFromZoomEdge = dragAxis === 'x' && touchLike && (
           (dx > 0 && previousAvailable() && panStart.x >= bounds.x - 0.5) ||
@@ -301,7 +295,7 @@ function bindSwipe(pane, index) {
     }
     sampleVelocity(event.clientX, event.clientY);
     if (mode === 'pan' && image && panStart) {
-      const bounds = imageZoomBounds(pane, image, state.zoom[index].scale);
+      const bounds = imageZoomBounds(pane, image, state.zoom[index].scale, getPaneGeometry(pane));
       queueZoom({
         scale: state.zoom[index].scale,
         x: resistBound(panStart.x + (event.clientX - startX), bounds.x),
@@ -342,6 +336,7 @@ function bindSwipe(pane, index) {
     const releaseVelocity = {...velocity};
     if (mode === 'swipe') {
       suppressNextViewerClick();
+      const paneWidth = getPaneGeometry(pane).width || pane.clientWidth;
       const projectedOffset = displayedOffset + projectGestureVelocity(releaseVelocity.x);
       const distanceThreshold = clampValue(pane.clientWidth * 0.2, 50, 225);
       const velocityCommit = Math.abs(releaseVelocity.x) >= GESTURE_MIN_SWIPE_SPEED

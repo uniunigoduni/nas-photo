@@ -1,3 +1,31 @@
+const paneGeometryCache = new WeakMap();
+const paneGeometryObserver = typeof ResizeObserver === 'function'
+  ? new ResizeObserver(entries => {
+      for (const entry of entries) paneGeometryCache.delete(entry.target);
+    })
+  : null;
+
+function getPaneGeometry(pane, forceRefresh = false) {
+  if (!pane) return {left: 0, top: 0, width: 0, height: 0};
+  if (!forceRefresh) {
+    const cached = paneGeometryCache.get(pane);
+    if (cached) return cached;
+  }
+  const rect = pane.getBoundingClientRect();
+  const width = rect.width || pane.clientWidth;
+  const height = rect.height || pane.clientHeight;
+  const geom = {left: rect.left, top: rect.top, width, height};
+  if (width > 0 && height > 0) {
+    paneGeometryCache.set(pane, geom);
+    paneGeometryObserver?.observe(pane);
+  }
+  return geom;
+}
+
+function invalidatePaneGeometry(pane) {
+  if (pane) paneGeometryCache.delete(pane);
+}
+
 function containedMediaSize(containerWidth, containerHeight, naturalWidth, naturalHeight) {
   const width = Math.max(1, Number(naturalWidth) || containerWidth);
   const height = Math.max(1, Number(naturalHeight) || containerHeight);
@@ -6,45 +34,52 @@ function containedMediaSize(containerWidth, containerHeight, naturalWidth, natur
 }
 
 function containedImageSize(pane, image) {
-  const placeholder = $('.viewer-image-placeholder', image.closest('.viewer-image-stage'));
-  const measurable = image.naturalWidth ? image : placeholder;
+  const g = getPaneGeometry(pane);
+  const measurable = image.naturalWidth
+    ? image
+    : $('.viewer-image-placeholder', image.closest('.viewer-image-stage'));
   return containedMediaSize(
-    pane.clientWidth, pane.clientHeight,
-    measurable?.naturalWidth || pane.clientWidth,
-    measurable?.naturalHeight || pane.clientHeight
+    g.width, g.height,
+    measurable?.naturalWidth || g.width,
+    measurable?.naturalHeight || g.height
   );
 }
 
 function fitSwipePreviews(pane) {
+  const initialWidth = pane.clientWidth;
+  const initialHeight = pane.clientHeight;
   $$('.swipe-preview', pane).forEach(image => {
-    const fit = () => {
+    const fit = (useInitial = false) => {
+      const paneWidth = useInitial ? initialWidth : pane.clientWidth;
+      const paneHeight = useInitial ? initialHeight : pane.clientHeight;
       const naturalWidth = Number(image.dataset.mediaWidth) || image.naturalWidth;
       const naturalHeight = Number(image.dataset.mediaHeight) || image.naturalHeight;
-      if (!naturalWidth || !naturalHeight || !pane.clientWidth || !pane.clientHeight) return;
-      const rendered = containedMediaSize(pane.clientWidth, pane.clientHeight, naturalWidth, naturalHeight);
+      if (!naturalWidth || !naturalHeight || !paneWidth || !paneHeight) return;
+      const rendered = containedMediaSize(paneWidth, paneHeight, naturalWidth, naturalHeight);
       image.style.width = `${rendered.width}px`;
       image.style.height = `${rendered.height}px`;
     };
-    fit();
-    if (!image.complete) image.addEventListener('load', fit, {once:true});
+    fit(true);
+    if (!image.complete) image.addEventListener('load', () => fit(false), {once:true});
   });
 }
 
-function imageZoomBounds(pane, image, scale) {
+function imageZoomBounds(pane, image, scale, geom = null) {
+  const g = geom || getPaneGeometry(pane);
   const rendered = containedImageSize(pane, image);
   return {
-    x: Math.max(0, (rendered.width * scale - pane.clientWidth) / 2),
-    y: Math.max(0, (rendered.height * scale - pane.clientHeight) / 2)
+    x: Math.max(0, (rendered.width * scale - g.width) / 2),
+    y: Math.max(0, (rendered.height * scale - g.height) / 2)
   };
 }
 
 function isPointOutsideDisplayedImage(pane, image, zoom, clientX, clientY) {
-  const rect = pane.getBoundingClientRect();
+  const g = getPaneGeometry(pane);
   const rendered = containedImageSize(pane, image);
   const width = rendered.width * zoom.scale;
   const height = rendered.height * zoom.scale;
-  const centerX = rect.left + rect.width / 2 + zoom.x;
-  const centerY = rect.top + rect.height / 2 + zoom.y;
+  const centerX = g.left + g.width / 2 + zoom.x;
+  const centerY = g.top + g.height / 2 + zoom.y;
   return clientX < centerX - width / 2 || clientX > centerX + width / 2 ||
     clientY < centerY - height / 2 || clientY > centerY + height / 2;
 }
@@ -103,9 +138,9 @@ function startGestureSpring({start, end, velocity = 0, dampingRatio = 1, natural
   };
 }
 
-function clampImageZoom(pane, image, zoom) {
+function clampImageZoom(pane, image, zoom, geom = null) {
   const scale = clampValue(zoom.scale, 1, MAX_IMAGE_ZOOM);
-  const bounds = imageZoomBounds(pane, image, scale);
+  const bounds = imageZoomBounds(pane, image, scale, geom);
   return {
     scale,
     x: clampValue(zoom.x, -bounds.x, bounds.x),
@@ -113,32 +148,38 @@ function clampImageZoom(pane, image, zoom) {
   };
 }
 
-function imageZoomAtPoint(pane, image, zoom, targetScale, clientX, clientY) {
+function imageZoomAtPoint(pane, image, zoom, targetScale, clientX, clientY, geom = null) {
   const scale = clampValue(targetScale, 1, MAX_IMAGE_ZOOM);
   if (scale <= 1.001) return {scale:1, x:0, y:0};
-  const rect = pane.getBoundingClientRect();
-  const centerX = rect.left + rect.width / 2;
-  const centerY = rect.top + rect.height / 2;
+  const g = geom || getPaneGeometry(pane);
+  const centerX = g.left + g.width / 2;
+  const centerY = g.top + g.height / 2;
   const ratio = scale / zoom.scale;
   return clampImageZoom(pane, image, {
     scale,
     x: clientX - centerX - (clientX - centerX - zoom.x) * ratio,
     y: clientY - centerY - (clientY - centerY - zoom.y) * ratio
-  });
+  }, g);
 }
 
-function normalizedWheelDelta(event, pane) {
-  const multiplier = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? pane.clientHeight : 1;
+function normalizedWheelDelta(event, pane, geom = null) {
+  const height = event.deltaMode === 2 ? (geom || getPaneGeometry(pane)).height : 1;
+  const multiplier = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? height : 1;
   return clampValue(event.deltaY * multiplier, -240, 240);
 }
 
 function applyImageZoom(image, zoom) {
-  image.classList.toggle('is-zoomed', zoom.scale > 1.001);
+  const zoomed = zoom.scale > 1.001;
+  if (image.classList.contains('is-zoomed') !== zoomed) {
+    image.classList.toggle('is-zoomed', zoomed);
+  }
   const transform = `translate3d(${zoom.x}px, ${zoom.y}px, 0) scale(${zoom.scale})`;
   image.style.transform = transform;
-  const stage = image.closest('.viewer-image-stage');
-  const placeholder = stage ? $('.viewer-image-placeholder', stage) : null;
-  if (placeholder) placeholder.style.transform = transform;
+  const stage = image.parentElement;
+  if (stage && !stage.classList.contains('is-loaded')) {
+    const placeholder = $('.viewer-image-placeholder', stage);
+    if (placeholder) placeholder.style.transform = transform;
+  }
 }
 
 function animateImageZoomTo(pane, image, index, target, options = {}) {
@@ -211,10 +252,17 @@ function revealFullViewerImage(image) {
     }
     stage.classList.add('is-loaded');
   };
+  const onError = () => {
+    if (!image.isConnected) return;
+    stage.classList.add('is-error');
+  };
   if (image.complete && image.naturalWidth) {
-    image.decode?.().then(reveal, reveal);
+    (image.decode?.().then(reveal, reveal)) ?? reveal();
+  } else if (image.complete && !image.naturalWidth) {
+    onError();
   } else {
-    image.addEventListener('load', () => image.decode?.().then(reveal, reveal) ?? reveal(), {once:true});
+    image.addEventListener('load', () => (image.decode?.().then(reveal, reveal)) ?? reveal(), {once:true});
+    image.addEventListener('error', onError, {once:true});
   }
 }
 

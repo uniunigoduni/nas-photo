@@ -27,6 +27,8 @@ const (
 	uploadCreateBodyLimit     = 4 << 20
 	uploadMaximumBatchFiles   = 5000
 	uploadMaximumSourceLength = 2048
+	compareBufferSize         = 256 * 1024
+	compareQuickCheckSize     = 16 * 1024
 )
 
 const (
@@ -106,8 +108,15 @@ var (
 	uploadTempRootTest      string
 	uploadCleanupOnce       sync.Once
 	uploadBatchLocks        sync.Map
+	uploadInflightFiles     sync.Map
 	uploadCommitProgressMu  sync.RWMutex
 	uploadCommitProgressMap = map[string]uploadCommitProgressView{}
+	cmpBufPool              = sync.Pool{
+		New: func() any {
+			b := make([]byte, compareBufferSize*2)
+			return &b
+		},
+	}
 )
 
 func (a *app) uploadRoutes(m *http.ServeMux) {
@@ -305,18 +314,21 @@ func (a *app) listUploadBatches(w http.ResponseWriter) {
 func (a *app) getUploadBatch(w http.ResponseWriter, batchID string) {
 	lock := uploadBatchLock(batchID)
 	lock.Lock()
-	defer lock.Unlock()
 	batch, err := loadUploadBatch(batchID)
 	if err != nil {
+		lock.Unlock()
 		http.Error(w, "upload batch not found", http.StatusNotFound)
 		return
 	}
 	if uploadBatchExpired(batch, time.Now()) {
 		a.removeUploadBatch(batch)
+		lock.Unlock()
 		http.Error(w, "upload batch expired", http.StatusGone)
 		return
 	}
-	jsonOut(w, map[string]any{"batch": uploadBatchResponse(batch)})
+	view := uploadBatchResponse(batch)
+	lock.Unlock()
+	jsonOut(w, map[string]any{"batch": view})
 }
 
 func uploadTotalBytes(batch *uploadBatch) int64 {
@@ -360,90 +372,138 @@ func (a *app) getUploadCommitProgress(w http.ResponseWriter, batchID string) {
 
 func (a *app) receiveUploadFile(w http.ResponseWriter, r *http.Request, batchID string, index int) {
 	lock := uploadBatchLock(batchID)
-	lock.Lock()
-	defer lock.Unlock()
+	inflightKey := batchID + ":" + strconv.Itoa(index)
 
+	// Phase 1: short critical section for validation and in-flight registration.
+	lock.Lock()
 	batch, err := loadUploadBatch(batchID)
 	if err != nil {
+		lock.Unlock()
 		http.NotFound(w, r)
 		return
 	}
 	if uploadBatchExpired(batch, time.Now()) {
 		a.removeUploadBatch(batch)
+		lock.Unlock()
 		http.Error(w, "upload batch expired", http.StatusGone)
 		return
 	}
 	if index >= len(batch.Files) || batch.Files[index].Index != index {
+		lock.Unlock()
 		http.Error(w, "invalid file index", http.StatusBadRequest)
 		return
 	}
 	if batch.State == uploadStateCommitting || batch.State == uploadStateCompleted {
+		lock.Unlock()
 		http.Error(w, "upload batch is not writable", http.StatusConflict)
 		return
 	}
 
 	file := &batch.Files[index]
+	expectedSize := file.Size
 	partPath, receivingPath, err := uploadPartPaths(batch.ID, index)
 	if err != nil {
+		lock.Unlock()
 		http.Error(w, "upload temp directory is unavailable", http.StatusInternalServerError)
 		return
 	}
 	if file.Uploaded {
-		if info, err := os.Stat(partPath); err == nil && info.Size() == file.Size {
+		if info, statErr := os.Stat(partPath); statErr == nil && info.Size() == expectedSize {
 			batch.LastActivityAt = time.Now()
 			batch.Error = ""
 			_ = saveUploadBatch(batch)
-			jsonOut(w, map[string]any{"batch": uploadBatchResponse(batch), "alreadyUploaded": true})
+			view := uploadBatchResponse(batch)
+			lock.Unlock()
+			jsonOut(w, map[string]any{"batch": view, "alreadyUploaded": true})
 			return
 		}
 		file.Uploaded = false
 	}
-
-	batch.State = uploadStateUploading
-	batch.LastActivityAt = time.Now()
-	batch.Error = ""
-	if err := saveUploadBatch(batch); err != nil {
-		http.Error(w, "could not update upload batch", http.StatusInternalServerError)
+	if _, loaded := uploadInflightFiles.LoadOrStore(inflightKey, struct{}{}); loaded {
+		lock.Unlock()
+		http.Error(w, "file upload already in progress", http.StatusConflict)
 		return
 	}
-	_ = os.Remove(receivingPath)
-	out, err := os.OpenFile(receivingPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	if batch.State != uploadStateUploading || batch.Error != "" {
+		batch.State = uploadStateUploading
+		batch.LastActivityAt = time.Now()
+		batch.Error = ""
+		if err := saveUploadBatch(batch); err != nil {
+			uploadInflightFiles.Delete(inflightKey)
+			lock.Unlock()
+			http.Error(w, "could not update upload batch", http.StatusInternalServerError)
+			return
+		}
+	}
+	lock.Unlock()
+	defer uploadInflightFiles.Delete(inflightKey)
+
+	// Phase 2: lock-free network receive, disk write, and atomic rename.
+	uniqueReceiving := receivingPath + "." + id()
+	out, err := os.OpenFile(uniqueReceiving, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
 		http.Error(w, "could not create upload temp file", http.StatusInternalServerError)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, file.Size)
-	written, copyErr := io.Copy(out, r.Body)
+	r.Body = http.MaxBytesReader(w, r.Body, expectedSize)
+	bufPtr := copyBufPool.Get().(*[]byte)
+	written, copyErr := io.CopyBuffer(out, r.Body, *bufPtr)
+	copyBufPool.Put(bufPtr)
 	syncErr := out.Sync()
 	closeErr := out.Close()
-	if copyErr != nil || syncErr != nil || closeErr != nil || written != file.Size {
-		_ = os.Remove(receivingPath)
-		batch.LastActivityAt = time.Now()
-		batch.Error = "file upload was interrupted"
-		_ = saveUploadBatch(batch)
+	if copyErr != nil || syncErr != nil || closeErr != nil || written != expectedSize {
+		_ = os.Remove(uniqueReceiving)
+		lock.Lock()
+		if latest, lerr := loadUploadBatch(batchID); lerr == nil {
+			latest.LastActivityAt = time.Now()
+			latest.Error = "file upload was interrupted"
+			_ = saveUploadBatch(latest)
+		}
+		lock.Unlock()
 		http.Error(w, "file upload was interrupted", http.StatusBadRequest)
 		return
 	}
 	_ = os.Remove(partPath)
-	if err := os.Rename(receivingPath, partPath); err != nil {
-		_ = os.Remove(receivingPath)
-		batch.LastActivityAt = time.Now()
-		batch.Error = err.Error()
-		_ = saveUploadBatch(batch)
+	if err := os.Rename(uniqueReceiving, partPath); err != nil {
+		_ = os.Remove(uniqueReceiving)
+		lock.Lock()
+		if latest, lerr := loadUploadBatch(batchID); lerr == nil {
+			latest.LastActivityAt = time.Now()
+			latest.Error = err.Error()
+			_ = saveUploadBatch(latest)
+		}
+		lock.Unlock()
 		http.Error(w, "could not finalize upload temp file", http.StatusInternalServerError)
 		return
 	}
-	file.Uploaded = true
-	batch.LastActivityAt = time.Now()
-	batch.Error = ""
-	if allUploadFilesReceived(batch) {
-		batch.State = uploadStateReady
+
+	// Phase 3: short critical section to update manifest with latest state.
+	lock.Lock()
+	latest, err := loadUploadBatch(batchID)
+	if err != nil {
+		lock.Unlock()
+		http.NotFound(w, r)
+		return
 	}
-	if err := saveUploadBatch(batch); err != nil {
+	if index >= len(latest.Files) || latest.State == uploadStateCommitting || latest.State == uploadStateCompleted {
+		lock.Unlock()
+		http.Error(w, "upload batch is not writable", http.StatusConflict)
+		return
+	}
+	latest.Files[index].Uploaded = true
+	latest.LastActivityAt = time.Now()
+	latest.Error = ""
+	if allUploadFilesReceived(latest) {
+		latest.State = uploadStateReady
+	}
+	if err := saveUploadBatch(latest); err != nil {
+		lock.Unlock()
 		http.Error(w, "could not update upload batch", http.StatusInternalServerError)
 		return
 	}
-	jsonOut(w, map[string]any{"batch": uploadBatchResponse(batch), "alreadyUploaded": false})
+	view := uploadBatchResponse(latest)
+	lock.Unlock()
+	jsonOut(w, map[string]any{"batch": view, "alreadyUploaded": false})
 }
 
 func (a *app) commitUploadBatch(w http.ResponseWriter, batchID string) {
@@ -678,19 +738,29 @@ func (a *app) indexUploadedBatch(batch *uploadBatch, destinationDir string) erro
 	}
 	a.scanMu.Lock()
 	defer a.scanMu.Unlock()
-	positions := make(map[string]int, len(a.items))
-	for i, item := range a.items {
-		positions[item.ID] = i
+	snap := a.snap.Load()
+	var byID map[string]int
+	if snap != nil && len(snap.Items) == len(a.items) {
+		byID = snap.ByID
+	} else {
+		byID = make(map[string]int, len(a.items))
+		for i, item := range a.items {
+			byID[item.ID] = i
+		}
 	}
+	added := make(map[string]int, len(items))
 	for _, item := range items {
-		if position, exists := positions[item.ID]; exists {
+		if position, exists := added[item.ID]; exists {
+			a.items[position] = item
+		} else if position, exists := byID[item.ID]; exists && position < len(a.items) && a.items[position].ID == item.ID {
 			a.items[position] = item
 		} else {
-			positions[item.ID] = len(a.items)
+			added[item.ID] = len(a.items)
 			a.items = append(a.items, item)
 		}
 		delete(a.duplicateGroups, item.ID)
 	}
+	a.publishSnapshotLocked()
 	return nil
 }
 
@@ -864,7 +934,7 @@ func saveUploadBatch(batch *uploadBatch) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	content, err := json.MarshalIndent(batch, "", "  ")
+	content, err := json.Marshal(batch)
 	if err != nil {
 		return err
 	}
@@ -982,15 +1052,24 @@ func allUploadFilesReceived(batch *uploadBatch) bool {
 }
 
 func planUploadTargetNames(destinationDir string, batch *uploadBatch) error {
-	reserved := map[string]bool{}
+	entries, err := os.ReadDir(destinationDir)
+	if err != nil {
+		return err
+	}
+	existing := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		existing[uploadNameKey(entry.Name())] = true
+	}
+	reserved := make(map[string]bool, len(batch.Files))
 	for i := range batch.Files {
 		file := &batch.Files[i]
 		if file.Skipped {
 			continue
 		}
 		if file.TargetName != "" {
-			finalPath := filepath.Join(destinationDir, file.TargetName)
-			if _, err := os.Stat(finalPath); err == nil {
+			key := uploadNameKey(file.TargetName)
+			if existing[key] {
+				finalPath := filepath.Join(destinationDir, file.TargetName)
 				partPath, _, pathErr := uploadPartPaths(batch.ID, i)
 				if pathErr != nil {
 					return pathErr
@@ -1000,18 +1079,16 @@ func planUploadTargetNames(destinationDir string, batch *uploadBatch) error {
 					return compareErr
 				}
 				if equal {
-					reserved[uploadNameKey(file.TargetName)] = true
+					reserved[key] = true
 					continue
 				}
 				file.TargetName = ""
-			} else if !errors.Is(err, os.ErrNotExist) {
-				return err
 			} else {
-				reserved[uploadNameKey(file.TargetName)] = true
+				reserved[key] = true
 				continue
 			}
 		}
-		name, err := nextUploadTargetName(destinationDir, file.Name, reserved)
+		name, err := nextUploadTargetNameInSet(file.Name, reserved, existing)
 		if err != nil {
 			return err
 		}
@@ -1019,6 +1096,26 @@ func planUploadTargetNames(destinationDir string, batch *uploadBatch) error {
 		reserved[uploadNameKey(name)] = true
 	}
 	return nil
+}
+
+func nextUploadTargetNameInSet(original string, reserved, existing map[string]bool) (string, error) {
+	ext := filepath.Ext(original)
+	base := strings.TrimSuffix(original, ext)
+	if base == "" {
+		base = "media"
+	}
+	for number := 1; number < 1000000; number++ {
+		candidate := original
+		if number > 1 {
+			candidate = base + "_" + strconv.Itoa(number) + ext
+		}
+		key := uploadNameKey(candidate)
+		if reserved[key] || existing[key] {
+			continue
+		}
+		return candidate, nil
+	}
+	return "", errors.New("could not allocate a unique upload file name")
 }
 
 func nextUploadTargetName(destinationDir, original string, reserved map[string]bool) (string, error) {
@@ -1085,7 +1182,9 @@ func copyUploadFile(source, destination string, expectedSize int64, onProgress f
 		return err
 	}
 	progressOut := &uploadProgressWriter{dst: out, onProgress: onProgress}
-	written, copyErr := io.Copy(progressOut, in)
+	bufPtr := copyBufPool.Get().(*[]byte)
+	written, copyErr := io.CopyBuffer(progressOut, in, *bufPtr)
+	copyBufPool.Put(bufPtr)
 	if onProgress != nil {
 		onProgress(written)
 	}
@@ -1128,8 +1227,38 @@ func uploadFilesEqual(leftPath, rightPath string, expectedSize int64) (bool, err
 	if leftInfo.Size() != expectedSize || rightInfo.Size() != expectedSize {
 		return false, nil
 	}
-	leftBuffer := make([]byte, 64*1024)
-	rightBuffer := make([]byte, len(leftBuffer))
+
+	bufPtr := cmpBufPool.Get().(*[]byte)
+	defer cmpBufPool.Put(bufPtr)
+	buf := *bufPtr
+	leftBuffer := buf[:compareBufferSize]
+	rightBuffer := buf[compareBufferSize:]
+
+	// Quick head & tail check for larger files before full sequential scan.
+	if expectedSize > compareBufferSize*2 {
+		lHead := leftBuffer[:compareQuickCheckSize]
+		rHead := rightBuffer[:compareQuickCheckSize]
+		if _, err := left.ReadAt(lHead, 0); err != nil {
+			return false, err
+		}
+		if _, err := right.ReadAt(rHead, 0); err != nil {
+			return false, err
+		}
+		if !bytes.Equal(lHead, rHead) {
+			return false, nil
+		}
+		tailOff := expectedSize - compareQuickCheckSize
+		if _, err := left.ReadAt(lHead, tailOff); err != nil {
+			return false, err
+		}
+		if _, err := right.ReadAt(rHead, tailOff); err != nil {
+			return false, err
+		}
+		if !bytes.Equal(lHead, rHead) {
+			return false, nil
+		}
+	}
+
 	for {
 		leftN, leftErr := io.ReadFull(left, leftBuffer)
 		rightN, rightErr := io.ReadFull(right, rightBuffer)

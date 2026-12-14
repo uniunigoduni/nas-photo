@@ -51,6 +51,7 @@
   gap: var(--river-gap);
   width: 100%;
   margin-bottom: var(--river-gap);
+  contain: layout paint style;
 }
 
 .river-row:last-child {
@@ -68,11 +69,9 @@
   border-radius: var(--nas-shape-extra-large, 28px);
   background: var(--nas-color-surface-container-high, #182238);
   color: var(--nas-color-on-surface, #fff);
-  transform: scale(1);
   box-shadow: var(--nas-elevation-level1, 0 1px 3px #0005);
-  transition: transform var(--nas-gallery-tile-effect-motion),
-    border-radius var(--nas-gallery-tile-effect-motion),
-    box-shadow var(--nas-gallery-tile-effect-motion);
+  contain: layout paint style;
+  transition: transform var(--nas-gallery-tile-effect-motion);
 }
 
 .river .tile {
