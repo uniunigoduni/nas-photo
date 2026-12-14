@@ -757,6 +757,7 @@ func (a *app) routes(m *http.ServeMux) {
 	m.HandleFunc("/api/thumbnails/generate", a.generateThumbnailsAPI)
 	m.HandleFunc("/api/thumbnails/regenerate", a.regenerateThumbnailsAPI)
 	m.HandleFunc("/api/thumbnails/cleanup", a.cleanupThumbnailsAPI)
+	m.HandleFunc("/api/thumbnails/batch", a.thumbnailBatch)
 	m.HandleFunc("/api/settings", a.settings)
 	m.HandleFunc("/api/settings/shortcuts", a.shortcuts)
 	m.HandleFunc("/api/settings/roots", a.settingsRoots)

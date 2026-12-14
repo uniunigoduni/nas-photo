@@ -221,6 +221,7 @@ function savePreferences() {
 
 function clearServiceWorkerThumbnails() {
   if ('serviceWorker' in navigator) {
+    window.clearBatchThumbCache?.();
     navigator.serviceWorker.controller?.postMessage({type: 'CLEAR_THUMBS'});
   }
 }
