@@ -25,7 +25,13 @@ function renderMaterialDialog(dialog, title, body, actions, options = {}) {
   const actionBar = dialog.querySelector(':scope > .dialog-shell-actions');
   if (!header || !content || !actionBar) throw new Error('Material dialog shell is incomplete');
   dialog.setAttribute('aria-label', title);
-  header.textContent = title;
+  if (options.headerAction) {
+    header.innerHTML = `<span class="dialog-shell-title">${escapeHTML(title)}</span>${options.headerAction}`;
+    header.classList.add('has-header-action');
+  } else {
+    header.textContent = title;
+    header.classList.remove('has-header-action');
+  }
   content.className = `dialog-shell-content${options.contentClass ? ` ${options.contentClass}` : ''}`;
   content.innerHTML = body;
   actionBar.className = `dialog-actions dialog-shell-actions${options.singleActions ? ' dialog-actions-single' : ''}`;
@@ -103,8 +109,10 @@ function showSortDialog(anchor = null, pinned = false) {
         ${choice(t('ascending'), 'order', 'asc', draft.order === 'asc')}
         ${choice(t('descending'), 'order', 'desc', draft.order === 'desc')}
       </div></div></div>`, `
-    <m3e-button variant="text" id="sort-cancel">${escapeHTML(t('cancel'))}</m3e-button>
-    <m3e-button variant="filled" id="sort-apply">${escapeHTML(t('applySort'))}</m3e-button>`);
+${anchor ? '' : `<m3e-button variant="text" id="sort-cancel">${escapeHTML(t('cancel'))}</m3e-button>
+    <m3e-button variant="filled" id="sort-apply">${escapeHTML(t('applySort'))}</m3e-button>`}`, {
+    headerAction: anchor ? `<m3e-button variant="filled" size="small" class="header-save-action" id="sort-apply">${escapeHTML(t('applySort'))}</m3e-button>` : ''
+  });
   const sync = () => {
     $$('[data-group="sort"]', overlay).forEach(button => button.selected = button.dataset.value === draft.sort);
     $$('[data-group="order"]', overlay).forEach(button => button.selected = button.dataset.value === draft.order);
@@ -128,8 +136,8 @@ function showSortDialog(anchor = null, pinned = false) {
   });
   bindChoice('[data-group="order"]', button => { draft.order = button.dataset.value; });
   bindChoice('[data-group="subsort"]', button => { draft.subSort = button.dataset.value; });
-  $('#sort-cancel', overlay).onclick = () => closeMaterialDialog(overlay);
-  $('#sort-apply', overlay).onclick = async () => {
+  const sortCancel = $('#sort-cancel', overlay); if (sortCancel) sortCancel.onclick = () => closeMaterialDialog(overlay);
+  const applySort = async () => {
     state.sort = draft.sort;
     state.order = draft.order;
     state.subSort = draft.subSort;
@@ -138,6 +146,7 @@ function showSortDialog(anchor = null, pinned = false) {
     closeMaterialDialog(overlay);
     await refreshGalleryItems();
   };
+  $('#sort-apply', overlay).onclick = applySort;
   openMaterialDialog(overlay, anchor, pinned);
   return overlay;
 }
@@ -155,8 +164,10 @@ function optionDialog(title, sections, initialValues, onSave, anchor = null, pin
       ${options.map(([optionText, value, disabled = false]) => choice(optionText, group, value,
         Object.prototype.hasOwnProperty.call(draft, group) && draft[group] === value, disabled)).join('')}
     </div></div>`).join('')}</div>`, `
-    <m3e-button variant="text" id="option-close">${escapeHTML(t('close'))}</m3e-button>
-    <m3e-button variant="filled" id="option-save" ${Object.keys(draft).length ? '' : 'disabled'}>${escapeHTML(t('save'))}</m3e-button>`);
+${anchor ? '' : `<m3e-button variant="text" id="option-close">${escapeHTML(t('close'))}</m3e-button>
+    <m3e-button variant="filled" id="option-save" ${Object.keys(draft).length ? '' : 'disabled'}>${escapeHTML(t('save'))}</m3e-button>`}`, {
+    headerAction: anchor ? `<m3e-button variant="filled" size="small" class="header-save-action" id="option-save" ${Object.keys(draft).length ? '' : 'disabled'}>${escapeHTML(t('save'))}</m3e-button>` : ''
+  });
   $$('.option', overlay).forEach(button => button.onbeforeinput = event => {
     event.preventDefault();
     draft[button.dataset.group] = button.dataset.value;
@@ -164,12 +175,13 @@ function optionDialog(title, sections, initialValues, onSave, anchor = null, pin
       if (candidate.dataset.group === button.dataset.group) candidate.selected = candidate.dataset.value === button.dataset.value;
     });
   });
-  $('#option-close', overlay).onclick = () => closeMaterialDialog(overlay);
-  $('#option-save', overlay).onclick = async () => {
+  const optionClose = $('#option-close', overlay); if (optionClose) optionClose.onclick = () => closeMaterialDialog(overlay);
+  const saveOptions = async () => {
     const values = {...draft};
     closeMaterialDialog(overlay);
     await onSave(values);
   };
+  $('#option-save', overlay).onclick = saveOptions;
   openMaterialDialog(overlay, anchor, pinned);
   return overlay;
 }
@@ -182,13 +194,13 @@ function actionDialog(title, sections, onSelect, anchor = null, pinned = false) 
       ${options.map(([optionText, value, disabled = false]) => `<m3e-button variant="tonal" size="small" class="option"
         data-value="${escapeHTML(value)}" ${disabled ? 'disabled' : ''}>${escapeHTML(optionText)}</m3e-button>`).join('')}
     </div></div>`).join('')}</div>`,
-    `<m3e-button variant="text" id="option-close">${escapeHTML(t('close'))}</m3e-button>`, {singleActions: true});
+    anchor ? '' : `<m3e-button variant="text" id="option-close">${escapeHTML(t('close'))}</m3e-button>`, {singleActions: true});
   $$('.option', overlay).forEach(button => button.onclick = async () => {
     const value = button.dataset.value;
     closeMaterialDialog(overlay);
     await onSelect(value);
   });
-  $('#option-close', overlay).onclick = () => closeMaterialDialog(overlay);
+  const actionClose = $('#option-close', overlay); if (actionClose) actionClose.onclick = () => closeMaterialDialog(overlay);
   openMaterialDialog(overlay, anchor, pinned);
   return overlay;
 }

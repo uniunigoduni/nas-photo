@@ -1,6 +1,147 @@
+let viewerItemsCacheRef = null;
+let viewerItemsCacheLength = -1;
+let viewerItemsIndexCache = new Map();
+
+function getViewerItemIndex(id) {
+  if (!id) return -1;
+  if (state.itemIndexById instanceof Map) {
+    const idx = state.itemIndexById.get(id);
+    if (idx !== undefined && state.items[idx]?.id === id) return idx;
+  }
+  if (viewerItemsCacheRef !== state.items || viewerItemsCacheLength !== state.items.length) {
+    viewerItemsCacheRef = state.items;
+    viewerItemsCacheLength = state.items.length;
+    viewerItemsIndexCache = new Map();
+    for (let i = 0; i < state.items.length; i++) {
+      viewerItemsIndexCache.set(state.items[i].id, i);
+    }
+  }
+  const cached = viewerItemsIndexCache.get(id);
+  if (cached !== undefined && state.items[cached]?.id === id) return cached;
+  return state.items.findIndex(item => item.id === id);
+}
+
 function findItem(id) {
-  return state.items.find(item => item.id === id) ||
-    state.viewerItems.find(item => item?.id === id && state.viewer.includes(id));
+  const index = getViewerItemIndex(id);
+  if (index >= 0) return state.items[index];
+  return state.viewerItems.find(item => item?.id === id && state.viewer.includes(id));
+}
+
+const VIEWER_PRELOAD_CACHE_MAX = 8;
+const viewerPreloadCache = new Map();
+let viewerPreloadGeneration = 0;
+let viewerPreloadTimer = 0;
+
+function evictViewerPreloadCache() {
+  while (viewerPreloadCache.size > VIEWER_PRELOAD_CACHE_MAX) {
+    const oldestKey = viewerPreloadCache.keys().next().value;
+    const oldest = viewerPreloadCache.get(oldestKey);
+    viewerPreloadCache.delete(oldestKey);
+    if (oldest?.img) {
+      try { oldest.img.src = ''; } catch {}
+    }
+  }
+}
+
+function clearViewerPreloadCache() {
+  viewerPreloadGeneration += 1;
+  clearTimeout(viewerPreloadTimer);
+  viewerPreloadTimer = 0;
+  for (const entry of viewerPreloadCache.values()) {
+    if (entry?.img) {
+      try { entry.img.src = ''; } catch {}
+    }
+  }
+  viewerPreloadCache.clear();
+}
+
+function preloadFullImage(item, generation) {
+  if (!item || item.kind !== 'image' || typeof Image !== 'function') return Promise.resolve();
+  const url = `/api/media/${item.id}/content`;
+  const existing = viewerPreloadCache.get(item.id);
+  if (existing && existing.url === url && !existing.failed) {
+    viewerPreloadCache.delete(item.id);
+    viewerPreloadCache.set(item.id, existing);
+    return existing.promise;
+  }
+  if (existing?.img) {
+    try { existing.img.src = ''; } catch {}
+    viewerPreloadCache.delete(item.id);
+  }
+  const img = new Image();
+  img.decoding = 'async';
+  const entry = {url, img, decoded: false, failed: false, promise: null};
+  viewerPreloadCache.set(item.id, entry);
+  evictViewerPreloadCache();
+  entry.promise = new Promise(resolve => {
+    let settled = false;
+    const finish = (failed = false) => {
+      if (settled) return;
+      settled = true;
+      entry.failed = failed;
+      entry.decoded = !failed;
+      resolve();
+    };
+    const decodeAndFinish = () => {
+      if (generation !== viewerPreloadGeneration) {
+        finish(true);
+        return;
+      }
+      (img.decode?.().then(() => finish(false), () => finish(false))) ?? finish(false);
+    };
+    img.addEventListener('load', decodeAndFinish, {once: true});
+    img.addEventListener('error', () => finish(true), {once: true});
+    img.src = url;
+    if (img.complete && img.naturalWidth) decodeAndFinish();
+  });
+  return entry.promise;
+}
+
+function scheduleViewerPreload(paneIndex = 0) {
+  viewerPreloadGeneration += 1;
+  const generation = viewerPreloadGeneration;
+  clearTimeout(viewerPreloadTimer);
+  viewerPreloadTimer = 0;
+  const id = state.viewer[paneIndex];
+  if (!id || document.hidden) return;
+  const index = getViewerItemIndex(id);
+  const immediate = [];
+  const secondary = [];
+  if (index >= 0) {
+    if (state.items[index + 1]) immediate.push(state.items[index + 1]);
+    if (state.items[index - 1]) immediate.push(state.items[index - 1]);
+    if (state.items[index + 2]) secondary.push(state.items[index + 2]);
+    if (state.items[index - 2]) secondary.push(state.items[index - 2]);
+  } else {
+    const neighbors = state.viewerNeighbors[paneIndex];
+    if (neighbors?.next) immediate.push(neighbors.next);
+    if (neighbors?.previous) immediate.push(neighbors.previous);
+  }
+  if (!immediate.length && !secondary.length) return;
+  viewerPreloadTimer = setTimeout(() => {
+    viewerPreloadTimer = 0;
+    if (generation !== viewerPreloadGeneration || document.hidden || !state.viewer[paneIndex]) return;
+    Promise.all(immediate.map(item => preloadFullImage(item, generation))).then(() => {
+      if (generation !== viewerPreloadGeneration || document.hidden || !state.viewer[paneIndex]) return;
+      secondary.forEach(item => { void preloadFullImage(item, generation); });
+    });
+  }, 50);
+}
+
+function releaseViewerMedia(root) {
+  if (!root || typeof root.querySelectorAll !== 'function') return;
+  root.querySelectorAll('video').forEach(video => {
+    try {
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+    } catch {}
+  });
+  root.querySelectorAll('img.viewer-image-full').forEach(img => {
+    if (!img.complete) {
+      try { img.src = ''; } catch {}
+    }
+  });
 }
 
 function syncViewerGalleryItems(previousItems = state.items) {
@@ -232,6 +373,7 @@ function renderViewer() {
     app.append(layer);
     document.body.classList.add('viewer-open');
   }
+  releaseViewerMedia(layer);
   layer.innerHTML = split
     ? `<main class="viewer is-split">
         <iframe class="split-window split-window-primary" data-role="primary"
@@ -284,11 +426,13 @@ function embeddedURL(role, snapshot = null) {
 
 function updateViewerPane(surface, paneIndex, retainedPreview = null, preserveControls = false) {
   if (!surface) return;
+  releaseViewerMedia(surface);
   const template = document.createElement('template');
   template.innerHTML = paneHTML(state.viewer[paneIndex], paneIndex).trim();
   surface.replaceChildren(template.content);
   installRetainedViewerPreview(surface, retainedPreview);
   connectViewerPane(surface, preserveControls);
+  scheduleViewerPreload(paneIndex);
 }
 
 function connectViewerPane(root, preserveControls = false) {
@@ -312,6 +456,14 @@ function leaveViewer() {
   if (embeddedMode && embeddedRole === 'primary') {
     parent.postMessage({type:'primaryGallery'}, location.origin);
   }
+  clearTimeout(state.controlsTimer);
+  state.controlsTimer = 0;
+  state.controlsHideAt = 0;
+  state.zoomAnimationCancel.forEach((cancel, i) => {
+    cancel?.();
+    state.zoomAnimationCancel[i] = null;
+  });
+  clearViewerPreloadCache();
   const scrollY = state.viewerScrollY;
   state.viewer[0] = null;
   state.viewer[1] = null;
@@ -319,7 +471,9 @@ function leaveViewer() {
   state.viewerNeighbors = [{previous: null, next: null}, {previous: null, next: null}];
   state.split = false;
   state.splitViewStates = null;
-  $('.viewer-layer', app)?.remove();
+  const layer = $('.viewer-layer', app);
+  releaseViewerMedia(layer);
+  layer?.remove();
   document.body.classList.remove('viewer-open');
   state.viewerTransitionSourceId = null;
   requestAnimationFrame(() => {
@@ -406,7 +560,7 @@ function paneHTML(id, index) {
         <img class="media zoomable viewer-image-full" src="${source}" alt="${escapeHTML(item.name)}" draggable="false"
           decoding="async" style="transform:${transform}">
       </span>`;
-  const itemIndex = state.items.findIndex(candidate => candidate.id === id);
+  const itemIndex = getViewerItemIndex(id);
   const previous = itemIndex >= 0 ? state.items[itemIndex - 1] : state.viewerNeighbors[index].previous;
   const next = itemIndex >= 0 ? state.items[itemIndex + 1] : state.viewerNeighbors[index].next;
   state.viewerNeighbors[index] = {previous: previous || null, next: next || null};
@@ -529,14 +683,20 @@ function bindControlVisibility(pane, preserve = false) {
     state.controlsHideAt = performance.now() + delay;
     state.controlsTimer = setTimeout(hide, delay);
   };
-  pane.addEventListener('pointerenter', event => reveal(event.pointerType));
-  pane.addEventListener('pointermove', event => reveal(event.pointerType));
-  pane.addEventListener('pointerdown', event => reveal(event.pointerType));
+  let lastMoveReveal = 0;
+  pane.addEventListener('pointerenter', event => reveal(event.pointerType), {passive: true});
+  pane.addEventListener('pointermove', event => {
+    const now = performance.now();
+    if (now - lastMoveReveal < 200) return;
+    lastMoveReveal = now;
+    reveal(event.pointerType);
+  }, {passive: true});
+  pane.addEventListener('pointerdown', event => reveal(event.pointerType), {passive: true});
   pane.addEventListener('pointerleave', event => {
     if (event.pointerType !== 'mouse') return;
     clearTimeout(state.controlsTimer);
     hide();
-  });
+  }, {passive: true});
   pane.addEventListener('focusin', () => reveal());
   const remaining = state.controlsHideAt - performance.now();
   if (preserve && remaining > 0) {
@@ -549,6 +709,7 @@ function bindControlVisibility(pane, preserve = false) {
 
 function constrainVisibleViewerZoom() {
   $$('.viewer .pane').forEach(pane => {
+    invalidatePaneGeometry(pane);
     fitSwipePreviews(pane);
     const image = $('.swipe-slide-current .zoomable', pane);
     if (!image) return;
@@ -559,15 +720,15 @@ function constrainVisibleViewerZoom() {
 
 async function move(paneIndex, delta, swipeOffset = 0, swipeVelocity = 0) {
   const current = state.viewer[paneIndex];
-  let index = state.items.findIndex(item => item.id === current);
+  let index = getViewerItemIndex(current);
   while (index < 0 && state.nextOffset >= 0) {
     if (!await loadNextPage()) return;
-    index = state.items.findIndex(item => item.id === current);
+    index = getViewerItemIndex(current);
   }
   let next = index < 0 ? state.viewerNeighbors[paneIndex][delta < 0 ? 'previous' : 'next'] : state.items[index + delta];
   while (!next && delta > 0 && state.nextOffset >= 0) {
     if (!await loadNextPage()) return;
-    index = state.items.findIndex(item => item.id === current);
+    index = getViewerItemIndex(current);
     next = state.items[index + delta];
   }
   if (next) {

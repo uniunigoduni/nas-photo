@@ -28,9 +28,36 @@ function installTooltipSystem() {
   });
 }
 
+let tooltipSyncFrame = 0;
+function scheduleTooltipSystem() {
+  if (tooltipSyncFrame) return;
+  tooltipSyncFrame = requestAnimationFrame(() => {
+    tooltipSyncFrame = 0;
+    installTooltipSystem();
+  });
+}
+
 function hasBlockingDialogOpen() {
   return $$('m3e-dialog').some(dialog => dialog.open) ||
     Boolean(typeof toolbarPopup !== 'undefined' && toolbarPopup?.panel?.disableClose);
+}
+
+let cachedShortcutsRef = null;
+let cachedShortcutSignature = '';
+let cachedShortcutByCode = new Map();
+function shortcutActionForCode(code) {
+  const shortcuts = state.shortcuts;
+  if (!shortcuts) return undefined;
+  const signature = `${shortcuts.prev1}|${shortcuts.next1}|${shortcuts.prev2}|${shortcuts.next2}|${shortcuts.loop}|${shortcuts.mute}|${shortcuts.splitToggle}`;
+  if (shortcuts !== cachedShortcutsRef || signature !== cachedShortcutSignature) {
+    cachedShortcutsRef = shortcuts;
+    cachedShortcutSignature = signature;
+    cachedShortcutByCode = new Map();
+    for (const [action, keyCode] of Object.entries(shortcuts)) {
+      if (keyCode && !cachedShortcutByCode.has(keyCode)) cachedShortcutByCode.set(keyCode, action);
+    }
+  }
+  return cachedShortcutByCode.get(code);
 }
 
 function navigateActiveScreen(delta, phase = 'start') {
@@ -98,7 +125,7 @@ function releaseAllNavigationHolds() {
 document.addEventListener('keydown', event => {
   if (hasBlockingDialogOpen()) return;
   if (['INPUT','TEXTAREA','SELECT'].includes(document.activeElement?.tagName)) return;
-  const action = Object.entries(state.shortcuts).find(([, code]) => code === event.code)?.[0];
+  const action = shortcutActionForCode(event.code);
   if (action === 'splitToggle') {
     if (event.repeat) return;
     event.preventDefault();
@@ -137,7 +164,7 @@ document.addEventListener('keydown', event => {
 });
 
 document.addEventListener('keyup', event => {
-  const action = Object.entries(state.shortcuts).find(([, code]) => code === event.code)?.[0];
+  const action = shortcutActionForCode(event.code);
   if (action === 'prev1' || action === 'next1' || action === 'prev2' || action === 'next2') {
     dispatchNavigationShortcut(action, 'stop');
   }
@@ -211,12 +238,14 @@ window.addEventListener('message', event => {
   }
 });
 
+let viewerZoomResizeFrame = 0;
 window.addEventListener('resize', () => {
   scheduleRiverLayout();
   if (innerWidth < 768 && state.split) {
     void collapseSplit();
   }
-  requestAnimationFrame(constrainVisibleViewerZoom);
+  if (viewerZoomResizeFrame) cancelAnimationFrame(viewerZoomResizeFrame);
+  viewerZoomResizeFrame = requestAnimationFrame(constrainVisibleViewerZoom);
 });
 
 window.addEventListener('storage', event => {
@@ -235,7 +264,7 @@ window.addEventListener('storage', event => {
 });
 
 installTooltipSystem();
-new MutationObserver(() => installTooltipSystem()).observe(app, {childList: true, subtree: true});
+new MutationObserver(scheduleTooltipSystem).observe(app, {childList: true, subtree: true});
 boot().catch(reason => {
   app.innerHTML = `<main class="page"><section class="card"><h1>NAS-PHOTO</h1>
     <p class="error">${t('bootError')}: ${escapeHTML(reason.message)}</p>

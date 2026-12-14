@@ -23,7 +23,8 @@ test('safe triangle preserves a diagonal route from trigger to its floating pane
 });
 
 test('immediate hover, outside click and keyboard dismissal are implemented without animation layers', () => {
-  assert.doesNotMatch(source, /TOOLBAR_HOVER_DELAY|TOOLBAR_HIDE_DELAY|setTimeout/);
+  assert.doesNotMatch(source, /TOOLBAR_HOVER_DELAY|TOOLBAR_HIDE_DELAY/);
+  assert.match(source, /TOOLBAR_TRIANGLE_TTL_MS = 300/);
   assert.match(source, /leaveToolbarSurface\(group, false, event\)/);
   assert.match(source, /new WeakMap\(\)/);
   assert.match(source, /inToolbarTriangle\(\{x: event\.clientX, y: event\.clientY\}\)/);
@@ -146,7 +147,7 @@ test('popover is positioned synchronously with no hover animation frame', () => 
   assert.ok(opening.indexOf('panel.showPopover()') < opening.indexOf('positionToolbarPopup(panel, anchor)'));
   assert.ok(opening.indexOf('positionToolbarPopup(panel, anchor)') < opening.indexOf("panel.removeAttribute('data-positioning')"));
   assert.doesNotMatch(opening, /requestAnimationFrame|setTimeout/);
-  assert.doesNotMatch(source, /requestAnimationFrame|setTimeout/);
+  assert.doesNotMatch(source, /requestAnimationFrame/);
 });
 
 test('capsule outer surface is unfilled while segments remain interactive', () => {
@@ -218,4 +219,18 @@ test('toolbar removes press ripple and pressed flash without hiding hover or foc
   assert.ok(!style.includes('--m3e-state-layer-hover-opacity'));
   assert.ok(!style.includes('--m3e-state-layer-focus-opacity'));
   assert.ok(style.includes('border-radius: ${shape} !important'));
+});
+
+test('safety triangle expires after 300ms', () => {
+  const {context, api} = fixture();
+  let now = 1000;
+  context.performance = {now: () => now};
+  context.clearTimeout = () => {};
+  context.panel = {getBoundingClientRect: () => ({left: 80, right: 300, top: 60, bottom: 280})};
+  vm.runInContext('toolbarPopup = {panel}; toolbarApex = {x: 115, y: 25, toAnchor: false, createdAt: 1000}', context);
+  assert.equal(api.inToolbarTriangle({x: 175, y: 45}), true);
+  now = 1299;
+  assert.equal(api.inToolbarTriangle({x: 175, y: 45}), true);
+  now = 1300;
+  assert.equal(api.inToolbarTriangle({x: 175, y: 45}), false);
 });

@@ -4,7 +4,12 @@
     '.mp4', '.mov', '.m4v', '.webm', '.mkv', '.avi'
   ]);
   const UPLOAD_PHASE_WEIGHT = 0.5;
-  const COMMIT_POLL_INTERVAL_MS = 200;
+  const UPLOAD_CONCURRENCY = 4;
+  const SCAN_CONCURRENCY = 16;
+  const RETRY_DELAYS_MS = [500, 1500, 3000];
+  const MAX_EXPIRED_RECREATES = 1;
+  const PROGRESS_THROTTLE_MS = 100;
+  const COMMIT_POLL_INTERVAL_MS = 400;
   const INTERNAL_DRAG_TYPE = 'application/x-nas-photo-internal';
   let internalDragActive = false;
 
@@ -52,11 +57,26 @@
   };
 
   let overlay;
+  let overlayTitleEl;
   let panel;
+  let panelTitleEl;
+  let panelMessageEl;
+  let panelDetailEl;
+  let progressEl;
+  let retryBtn;
+  let discardBtn;
+  let closeBtn;
+  let lastAppliedLang = null;
+
   let dragDepth = 0;
   let activeSession = null;
-  let activeXHR = null;
+  const activeXHRs = new Set();
   let dropInProgress = false;
+
+  let pendingProgressValue = null;
+  let progressRafId = null;
+  let progressTimerId = null;
+  let lastProgressRenderAt = 0;
 
   function language() {
     return document.documentElement.lang === 'ja' ? 'ja' : 'en';
@@ -79,8 +99,8 @@
       card.append(title);
       overlay.append(card);
       document.body.append(overlay);
+      overlayTitleEl = title;
     }
-    $('.upload-drop-title', overlay).textContent = msg('dropTitle');
 
     if (!panel) {
       panel = document.createElement('section');
@@ -99,15 +119,28 @@
           <m3e-button variant="text" size="small" class="upload-discard"></m3e-button>
         </div>`;
       document.body.append(panel);
-      $('.upload-close', panel).onclick = () => {
+      panelTitleEl = $('.upload-status-title', panel);
+      panelMessageEl = $('.upload-status-message', panel);
+      panelDetailEl = $('.upload-status-detail', panel);
+      progressEl = $('.upload-progress', panel);
+      retryBtn = $('.upload-retry', panel);
+      discardBtn = $('.upload-discard', panel);
+      closeBtn = $('.upload-close', panel);
+      closeBtn.onclick = () => {
         if (!activeSession || activeSession.finished || activeSession.failed) panel.hidden = true;
       };
-      $('.upload-retry', panel).onclick = () => retryActiveUpload();
-      $('.upload-discard', panel).onclick = () => discardActiveUpload();
+      retryBtn.onclick = () => retryActiveUpload();
+      discardBtn.onclick = () => discardActiveUpload();
     }
-    $('.upload-close', panel).setAttribute('aria-label', msg('close'));
-    $('.upload-retry', panel).textContent = msg('retry');
-    $('.upload-discard', panel).textContent = msg('discard');
+
+    const lang = language();
+    if (lang !== lastAppliedLang) {
+      lastAppliedLang = lang;
+      overlayTitleEl.textContent = msg('dropTitle');
+      closeBtn.setAttribute('aria-label', msg('close'));
+      retryBtn.textContent = msg('retry');
+      discardBtn.textContent = msg('discard');
+    }
   }
 
   function $(selector, root = document) {
@@ -115,35 +148,81 @@
   }
 
   function showOverlay() {
+    if (overlay && !overlay.hidden) return;
     ensureUI();
     overlay.hidden = false;
   }
 
   function hideOverlay() {
-    if (overlay) overlay.hidden = true;
+    if (overlay && !overlay.hidden) overlay.hidden = true;
   }
 
   function showPanel(message, detail = '') {
     ensureUI();
-    panel.hidden = false;
-    $('.upload-status-title', panel).textContent = msg('uploadTitle');
-    $('.upload-status-message', panel).textContent = message;
-    $('.upload-status-detail', panel).textContent = detail;
+    if (panel.hidden) panel.hidden = false;
+    const title = msg('uploadTitle');
+    if (panelTitleEl.textContent !== title) panelTitleEl.textContent = title;
+    if (panelMessageEl.textContent !== message) panelMessageEl.textContent = message;
+    if (panelDetailEl.textContent !== detail) panelDetailEl.textContent = detail;
   }
 
   function setActions({retry = false, discard = false, close = false} = {}) {
     ensureUI();
-    $('.upload-retry', panel).hidden = !retry;
-    $('.upload-discard', panel).hidden = !discard;
-    $('.upload-close', panel).hidden = !close;
+    retryBtn.hidden = !retry;
+    discardBtn.hidden = !discard;
+    closeBtn.hidden = !close;
+  }
+
+  function clearScheduledProgress() {
+    if (progressRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(progressRafId);
+    }
+    if (progressTimerId !== null) {
+      clearTimeout(progressTimerId);
+    }
+    progressRafId = null;
+    progressTimerId = null;
+    pendingProgressValue = null;
   }
 
   function setProgress(value) {
+    clearScheduledProgress();
     ensureUI();
     const normalized = Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0));
-    const progress = $('.upload-progress', panel);
-    progress.max = 1;
-    progress.value = normalized;
+    progressEl.max = 1;
+    progressEl.value = normalized;
+    lastProgressRenderAt = Date.now();
+  }
+
+  function flushScheduledProgress() {
+    progressRafId = null;
+    progressTimerId = null;
+    if (pendingProgressValue === null) return;
+    const value = pendingProgressValue;
+    pendingProgressValue = null;
+    setProgress(value);
+  }
+
+  function scheduleProgress(value) {
+    pendingProgressValue = value;
+    if (progressRafId !== null || progressTimerId !== null) return;
+    const elapsed = Date.now() - lastProgressRenderAt;
+    if (elapsed >= PROGRESS_THROTTLE_MS) {
+      if (typeof requestAnimationFrame === 'function') {
+        progressRafId = requestAnimationFrame(flushScheduledProgress);
+      } else {
+        flushScheduledProgress();
+      }
+      return;
+    }
+    progressTimerId = setTimeout(() => {
+      progressTimerId = null;
+      if (typeof requestAnimationFrame === 'function') {
+        progressRafId = requestAnimationFrame(flushScheduledProgress);
+      } else {
+        flushScheduledProgress();
+      }
+    }, PROGRESS_THROTTLE_MS - elapsed);
   }
 
   function formatBytes(bytes) {
@@ -179,15 +258,39 @@
     return false;
   }
 
-  async function walkFileSystemHandle(handle, prefix, output, counters) {
+  function createConcurrencyPool(limit) {
+    let active = 0;
+    const queue = [];
+    const pump = () => {
+      while (active < limit && queue.length) {
+        const {fn, resolve, reject} = queue.shift();
+        active++;
+        Promise.resolve()
+          .then(fn)
+          .then(resolve, reject)
+          .finally(() => {
+            active--;
+            pump();
+          });
+      }
+    };
+    return fn => new Promise((resolve, reject) => {
+      queue.push({fn, resolve, reject});
+      pump();
+    });
+  }
+
+  async function walkFileSystemHandle(handle, prefix, output, counters, pool, pending) {
     if (handle.kind === 'file') {
-      const file = await handle.getFile();
-      appendDroppedFile(file, prefix ? `${prefix}/${file.name}` : file.name, output, counters);
+      pending.push(pool(async () => {
+        const file = await handle.getFile();
+        appendDroppedFile(file, prefix ? `${prefix}/${file.name}` : file.name, output, counters);
+      }));
       return;
     }
     const current = prefix ? `${prefix}/${handle.name}` : handle.name;
     for await (const child of handle.values()) {
-      await walkFileSystemHandle(child, current, output, counters);
+      await walkFileSystemHandle(child, current, output, counters, pool, pending);
     }
   }
 
@@ -199,10 +302,12 @@
     return new Promise((resolve, reject) => reader.readEntries(resolve, reject));
   }
 
-  async function walkWebkitEntry(entry, prefix, output, counters) {
+  async function walkWebkitEntry(entry, prefix, output, counters, pool, pending) {
     if (entry.isFile) {
-      const file = await readEntryFile(entry);
-      appendDroppedFile(file, prefix ? `${prefix}/${file.name}` : file.name, output, counters);
+      pending.push(pool(async () => {
+        const file = await readEntryFile(entry);
+        appendDroppedFile(file, prefix ? `${prefix}/${file.name}` : file.name, output, counters);
+      }));
       return;
     }
     if (!entry.isDirectory) return;
@@ -211,19 +316,23 @@
     while (true) {
       const children = await readEntryChildren(reader);
       if (!children.length) break;
-      for (const child of children) await walkWebkitEntry(child, current, output, counters);
+      for (const child of children) {
+        await walkWebkitEntry(child, current, output, counters, pool, pending);
+      }
     }
   }
 
   async function collectDroppedFiles(dataTransfer) {
     const output = [];
     const counters = {seen: 0, skipped: 0};
+    const pool = createConcurrencyPool(SCAN_CONCURRENCY);
+    const pending = [];
     const items = [...(dataTransfer.items || [])].filter(item => item.kind === 'file');
     if (items.length) {
       for (const item of items) {
         const entry = typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null;
         if (entry?.isDirectory) {
-          await walkWebkitEntry(entry, '', output, counters);
+          await walkWebkitEntry(entry, '', output, counters, pool, pending);
           continue;
         }
         const file = item.getAsFile();
@@ -232,19 +341,20 @@
           continue;
         }
         if (entry) {
-          await walkWebkitEntry(entry, '', output, counters);
+          await walkWebkitEntry(entry, '', output, counters, pool, pending);
           continue;
         }
         if (typeof item.getAsFileSystemHandle === 'function') {
           try {
             const handle = await item.getAsFileSystemHandle();
             if (handle) {
-              await walkFileSystemHandle(handle, '', output, counters);
+              await walkFileSystemHandle(handle, '', output, counters, pool, pending);
               continue;
             }
           } catch (_) {}
         }
       }
+      if (pending.length) await Promise.all(pending);
     }
     if (!items.length || !output.length) {
       if (items.length) {
@@ -309,6 +419,18 @@
     return new Promise(resolve => setTimeout(resolve, ms));
   }
 
+  function isRetryableUploadError(error) {
+    if (!error || error.aborted) return false;
+    if (error.status === 404 || error.status === 410) return false;
+    if (!error.status) return true;
+    return error.status === 429 || (error.status >= 500 && error.status < 600);
+  }
+
+  function abortActiveXHRs() {
+    for (const xhr of [...activeXHRs]) xhr.abort();
+    activeXHRs.clear();
+  }
+
   async function commitBatchWithProgress(session) {
     let settled = false;
     let result = null;
@@ -317,6 +439,9 @@
       .then(value => { result = value; }, error => { failure = error; })
       .finally(() => { settled = true; });
 
+    let lastDone = -1;
+    let lastTotal = -1;
+    let lastActive = null;
     while (!settled) {
       await sleep(COMMIT_POLL_INTERVAL_MS);
       if (settled) break;
@@ -325,9 +450,13 @@
         const progress = response.progress || {};
         const total = Number(progress.totalBytes) || 0;
         const done = Number(progress.doneBytes) || 0;
-        if (total > 0) {
+        const active = Boolean(progress.active);
+        if (total > 0 && (done !== lastDone || total !== lastTotal || active !== lastActive)) {
+          lastDone = done;
+          lastTotal = total;
+          lastActive = active;
           const rawRatio = Math.max(0, Math.min(1, done / total));
-          const ratio = progress.active ? Math.min(0.98, rawRatio) : rawRatio;
+          const ratio = active ? Math.min(0.98, rawRatio) : rawRatio;
           setProgress(UPLOAD_PHASE_WEIGHT + (1 - UPLOAD_PHASE_WEIGHT) * ratio);
           showPanel(msg('committing'), `${msg('destination', session.batch.destination)} · ${formatBytes(done)} / ${formatBytes(total)}`);
         }
@@ -340,7 +469,7 @@
   function uploadFile(batchID, index, file, onProgress) {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
-      activeXHR = xhr;
+      activeXHRs.add(xhr);
       xhr.open('PUT', `/api/uploads/batches/${encodeURIComponent(batchID)}/files/${index}`);
       xhr.withCredentials = true;
       xhr.setRequestHeader('Content-Type', 'application/octet-stream');
@@ -348,7 +477,7 @@
         if (event.lengthComputable) onProgress(event.loaded, event.total);
       };
       xhr.onload = () => {
-        activeXHR = null;
+        activeXHRs.delete(xhr);
         if (xhr.status >= 200 && xhr.status < 300) {
           try {
             resolve(JSON.parse(xhr.responseText));
@@ -362,17 +491,37 @@
         reject(error);
       };
       xhr.onerror = () => {
-        activeXHR = null;
+        activeXHRs.delete(xhr);
         reject(new Error('network error'));
       };
       xhr.onabort = () => {
-        activeXHR = null;
+        activeXHRs.delete(xhr);
         const error = new Error('upload aborted');
         error.aborted = true;
         reject(error);
       };
       xhr.send(file);
     });
+  }
+
+  async function uploadFileWithRetry(session, index, onProgress) {
+    const file = session.descriptors[index].file;
+    for (let attempt = 0; ; attempt++) {
+      if (session.cancelled) {
+        const error = new Error('upload aborted');
+        error.aborted = true;
+        throw error;
+      }
+      try {
+        return await uploadFile(session.batch.id, index, file, onProgress);
+      } catch (error) {
+        if (session.cancelled || error.aborted || !isRetryableUploadError(error) || attempt >= RETRY_DELAYS_MS.length) {
+          throw error;
+        }
+        onProgress(0);
+        await sleep(RETRY_DELAYS_MS[attempt]);
+      }
+    }
   }
 
   async function refreshBatch(session) {
@@ -386,7 +535,7 @@
     }
   }
 
-  async function startBatchUpload(session) {
+  async function startBatchUpload(session, expiredRecreates = 0) {
     activeSession = session;
     session.failed = false;
     session.finished = false;
@@ -401,38 +550,93 @@
     }
 
     const total = totalBytes(session.batch);
-    setProgress(uploadPhaseProgress(uploadedBytes(session.batch), total));
+    const totalFiles = session.batch.files.length;
+    let completedBytes = uploadedBytes(session.batch);
+    let completedCount = uploadedCount(session.batch);
+    const inFlightBytes = new Map();
+    const detailText = `${msg('destination', session.batch.destination)} · ${formatBytes(total)}`;
+
+    const currentLoadedBytes = () => {
+      let inFlight = 0;
+      for (const loaded of inFlightBytes.values()) inFlight += loaded;
+      return completedBytes + inFlight;
+    };
+
+    setProgress(uploadPhaseProgress(completedBytes, total));
+
+    const pendingIndices = [];
     for (let index = 0; index < session.descriptors.length; index++) {
+      if (!session.batch.files[index]?.uploaded) pendingIndices.push(index);
+    }
+
+    if (pendingIndices.length > 0) {
+      showPanel(msg('uploading', completedCount, totalFiles), detailText);
+      let cursor = 0;
+      let fatalError = null;
+      let expiredError = null;
+
+      const workerCount = Math.min(UPLOAD_CONCURRENCY, pendingIndices.length);
+      const workers = Array.from({length: workerCount}, async () => {
+        while (cursor < pendingIndices.length && !session.cancelled && !fatalError && !expiredError) {
+          const index = pendingIndices[cursor++];
+          try {
+            await uploadFileWithRetry(session, index, loaded => {
+              inFlightBytes.set(index, loaded);
+              scheduleProgress(uploadPhaseProgress(currentLoadedBytes(), total));
+            });
+            inFlightBytes.delete(index);
+            const fileMeta = session.batch.files[index];
+            if (fileMeta && !fileMeta.uploaded) {
+              fileMeta.uploaded = true;
+              completedBytes += fileMeta.size;
+              completedCount++;
+            }
+            if (!session.cancelled && !fatalError && !expiredError) {
+              showPanel(msg('uploading', completedCount, totalFiles), detailText);
+              scheduleProgress(uploadPhaseProgress(currentLoadedBytes(), total));
+            }
+          } catch (error) {
+            inFlightBytes.delete(index);
+            if (session.cancelled || error.aborted) return;
+            if (error.status === 404 || error.status === 410) {
+              if (!expiredError) {
+                expiredError = error;
+                abortActiveXHRs();
+              }
+              return;
+            }
+            if (!fatalError) {
+              fatalError = error;
+              abortActiveXHRs();
+            }
+            return;
+          }
+        }
+      });
+
+      await Promise.all(workers);
+
       if (session.cancelled) return;
-      if (session.batch.files[index]?.uploaded) continue;
-      const doneBefore = uploadedBytes(session.batch);
-      const countBefore = uploadedCount(session.batch);
-      showPanel(
-        msg('uploading', countBefore, session.batch.files.length),
-        `${msg('destination', session.batch.destination)} · ${formatBytes(total)}`
-      );
-      try {
-        const result = await uploadFile(session.batch.id, index, session.descriptors[index].file, loaded => {
-          setProgress(uploadPhaseProgress(doneBefore + loaded, total));
-        });
-        session.batch = result.batch;
-        setProgress(uploadPhaseProgress(uploadedBytes(session.batch), total));
-      } catch (error) {
-        if (session.cancelled || error.aborted) return;
-        if (error.status === 404 || error.status === 410) {
+      if (expiredError) {
+        if (expiredRecreates < MAX_EXPIRED_RECREATES) {
           showPanel(msg('expired'), msg('found', session.descriptors.length, session.skipped));
           const created = await createOrResumeBatch(session.descriptors);
           session.batch = created.batch;
-          return startBatchUpload(session);
+          return startBatchUpload(session, expiredRecreates + 1);
         }
+        fatalError = expiredError;
+      }
+      if (fatalError) {
         session.failed = true;
+        clearScheduledProgress();
         showPanel(
           msg('interrupted'),
-          `${uploadedCount(session.batch)} / ${session.batch.files.length} · ${error.message}`
+          `${completedCount} / ${totalFiles} · ${fatalError.message}`
         );
         setActions({retry: true, discard: true, close: true});
         return;
       }
+      setProgress(uploadPhaseProgress(completedBytes, total));
     }
 
     if (session.cancelled) return;
@@ -477,7 +681,8 @@
       return;
     }
     session.cancelled = true;
-    if (activeXHR) activeXHR.abort();
+    clearScheduledProgress();
+    abortActiveXHRs();
     setActions({retry: false, discard: false, close: false});
     try {
       await requestJSON(`/api/uploads/batches/${encodeURIComponent(session.batch.id)}`, {method: 'DELETE'});
@@ -487,20 +692,20 @@
   }
 
   async function processDrop(event) {
+    ensureUI();
+    showPanel(msg('scanning'));
+    setProgress(0);
+    setActions({retry: false, discard: false, close: false});
+
     let collected;
     try {
       collected = await collectDroppedFiles(event.dataTransfer);
     } catch (error) {
-      ensureUI();
       showPanel(msg('error'), error.message);
       setActions({close: true});
       return;
     }
 
-    ensureUI();
-    showPanel(msg('scanning'));
-    setProgress(0);
-    setActions({retry: false, discard: false, close: false});
     try {
       await requestJSON('/api/auth/me');
     } catch (error) {

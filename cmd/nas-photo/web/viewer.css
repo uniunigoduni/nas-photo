@@ -38,6 +38,7 @@ body.viewer-open {
   min-width: 0;
   min-height: 0;
   overflow: hidden;
+  contain: layout style paint;
   gap: 2px;
   background: var(--nas-color-scrim, #01040a);
 }
@@ -324,4 +325,10 @@ body.viewer-open {
     pointer-events: auto;
     touch-action: manipulation;
   }
+}
+
+.embedded-opening-viewer .top-shell,
+.embedded-opening-viewer .selection-summary,
+.embedded-opening-viewer #gallery {
+  visibility: hidden;
 }

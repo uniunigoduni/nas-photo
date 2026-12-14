@@ -1,7 +1,9 @@
 package main
 
 import (
-	"bytes"
+	"bufio"
+	"compress/gzip"
+	"container/list"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -9,11 +11,13 @@ import (
 	"database/sql"
 	"embed"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"image"
+	"image/color"
 	_ "image/gif"
 	"image/jpeg"
 	_ "image/png"
@@ -31,6 +35,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/argon2"
@@ -68,6 +73,143 @@ type store struct {
 	file string
 	Settings
 }
+
+type sortCacheKey struct {
+	filter, condition, sortBy, order, subSort, seed string
+}
+
+type LibrarySnapshot struct {
+	Version         uint64
+	Items           []Item
+	ByID            map[string]int
+	NameLower       []string
+	DayKey          []int64
+	ThumbKey        []string
+	DuplicateGroups map[string]string
+	dupCounts       map[string]int
+	sortCache       sync.Map // sortCacheKey -> []int
+	sortCacheCount  atomic.Int32
+}
+
+const (
+	thumbLRUMaxBytes = 64 << 20 // 64 MiB
+	maxSortCacheKeys = 64
+)
+
+type thumbLRUEntry struct {
+	key  string
+	data []byte
+}
+
+type thumbLRU struct {
+	mu       sync.Mutex
+	maxBytes int64
+	curBytes int64
+	ll       *list.List
+	items    map[string]*list.Element
+}
+
+func newThumbLRU(maxBytes int64) *thumbLRU {
+	return &thumbLRU{
+		maxBytes: maxBytes,
+		ll:       list.New(),
+		items:    make(map[string]*list.Element),
+	}
+}
+
+func (c *thumbLRU) Get(key string) ([]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[key]; ok {
+		c.ll.MoveToFront(el)
+		return el.Value.(*thumbLRUEntry).data, true
+	}
+	return nil, false
+}
+
+func (c *thumbLRU) Put(key string, data []byte) {
+	size := int64(len(data))
+	if size == 0 || size > c.maxBytes {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[key]; ok {
+		entry := el.Value.(*thumbLRUEntry)
+		c.curBytes -= int64(len(entry.data))
+		entry.data = data
+		c.curBytes += size
+		c.ll.MoveToFront(el)
+	} else {
+		el := c.ll.PushFront(&thumbLRUEntry{key: key, data: data})
+		c.items[key] = el
+		c.curBytes += size
+	}
+	for c.curBytes > c.maxBytes {
+		back := c.ll.Back()
+		if back == nil {
+			break
+		}
+		entry := back.Value.(*thumbLRUEntry)
+		c.ll.Remove(back)
+		delete(c.items, entry.key)
+		c.curBytes -= int64(len(entry.data))
+	}
+}
+
+func (c *thumbLRU) Delete(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[key]; ok {
+		entry := el.Value.(*thumbLRUEntry)
+		c.ll.Remove(el)
+		delete(c.items, key)
+		c.curBytes -= int64(len(entry.data))
+	}
+}
+
+func (c *thumbLRU) Clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ll.Init()
+	clear(c.items)
+	c.curBytes = 0
+}
+
+type flightCall struct {
+	wg  sync.WaitGroup
+	err error
+}
+
+type thumbSingleflight struct {
+	mu    sync.Mutex
+	calls map[string]*flightCall
+}
+
+func (g *thumbSingleflight) Do(key string, fn func() error) error {
+	g.mu.Lock()
+	if g.calls == nil {
+		g.calls = make(map[string]*flightCall)
+	}
+	if c, ok := g.calls[key]; ok {
+		g.mu.Unlock()
+		c.wg.Wait()
+		return c.err
+	}
+	c := &flightCall{}
+	c.wg.Add(1)
+	g.calls[key] = c
+	g.mu.Unlock()
+
+	c.err = fn()
+	c.wg.Done()
+
+	g.mu.Lock()
+	delete(g.calls, key)
+	g.mu.Unlock()
+	return c.err
+}
+
 type app struct {
 	libraryMu                sync.Mutex
 	duplicateGroups          map[string]string
@@ -95,11 +237,362 @@ type app struct {
 	uploadRescanPending      bool
 	uploadRescanRunning      bool
 	sessions                 map[string]time.Time
-	sessionMu                sync.Mutex
+	sessionMu                sync.RWMutex
 	cacheDir                 string
 	catalogFile              string
 	db                       *sql.DB
-	thumbMu                  sync.Mutex
+	snap                     atomic.Pointer[LibrarySnapshot]
+	snapVer                  atomic.Uint64
+	thumbCacheOnce           sync.Once
+	thumbCache               *thumbLRU
+	thumbFlight              thumbSingleflight
+}
+
+func (a *app) getThumbCache() *thumbLRU {
+	a.thumbCacheOnce.Do(func() {
+		if a.thumbCache == nil {
+			a.thumbCache = newThumbLRU(thumbLRUMaxBytes)
+		}
+	})
+	return a.thumbCache
+}
+
+// publishSnapshotLocked builds a new immutable LibrarySnapshot from a.items and a.duplicateGroups.
+// Caller must hold a.scanMu.
+func (a *app) publishSnapshotLocked() *LibrarySnapshot {
+	n := len(a.items)
+	items := make([]Item, n)
+	copy(items, a.items)
+	byID := make(map[string]int, n)
+	nameLower := make([]string, n)
+	dayKey := make([]int64, n)
+	thumbKey := make([]string, n)
+	for i := range items {
+		it := &items[i]
+		byID[it.ID] = i
+		nameLower[i] = strings.ToLower(it.Name)
+		dayKey[i] = int64(calendarDayKey(it.Modified))
+		thumbKey[i] = thumbnailKey(*it)
+	}
+	var dupGroups map[string]string
+	var dupCounts map[string]int
+	if len(a.duplicateGroups) > 0 {
+		dupGroups = make(map[string]string, len(a.duplicateGroups))
+		for k, v := range a.duplicateGroups {
+			dupGroups[k] = v
+		}
+		dupCounts = make(map[string]int)
+		for i := range items {
+			if g := dupGroups[items[i].ID]; g != "" && !isTrashPath(items[i].Path) {
+				dupCounts[g]++
+			}
+		}
+	}
+	s := &LibrarySnapshot{
+		Version:         a.snapVer.Add(1),
+		Items:           items,
+		ByID:            byID,
+		NameLower:       nameLower,
+		DayKey:          dayKey,
+		ThumbKey:        thumbKey,
+		DuplicateGroups: dupGroups,
+		dupCounts:       dupCounts,
+	}
+	a.snap.Store(s)
+	return s
+}
+
+func (a *app) snapshot() *LibrarySnapshot {
+	if s := a.snap.Load(); s != nil {
+		return s
+	}
+	a.scanMu.Lock()
+	defer a.scanMu.Unlock()
+	if s := a.snap.Load(); s != nil {
+		return s
+	}
+	return a.publishSnapshotLocked()
+}
+
+func (a *app) lookupItem(itemID string) (Item, bool) {
+	snap := a.snapshot()
+	if idx, ok := snap.ByID[itemID]; ok {
+		return snap.Items[idx], true
+	}
+	return Item{}, false
+}
+
+func (s *LibrarySnapshot) getSortedIndices(filter, condition, sortBy, order, subSort, seed string) []int {
+	key := sortCacheKey{
+		filter:    filter,
+		condition: condition,
+		sortBy:    sortBy,
+		order:     order,
+		subSort:   subSort,
+		seed:      seed,
+	}
+	if cached, ok := s.sortCache.Load(key); ok {
+		return cached.([]int)
+	}
+
+	duplicatesOnly := condition == "duplicates"
+	indices := make([]int, 0, len(s.Items))
+	for i := range s.Items {
+		it := &s.Items[i]
+		if isTrashPath(it.Path) {
+			continue
+		}
+		if duplicatesOnly && s.dupCounts[s.DuplicateGroups[it.ID]] < 2 {
+			continue
+		}
+		if filter == "video" && it.Kind != "video" {
+			continue
+		}
+		if filter == "image" && it.Kind == "video" {
+			continue
+		}
+		indices = append(indices, i)
+	}
+
+	if sortBy == "random" {
+		hashes := make([]uint64, len(indices))
+		for pos, idx := range indices {
+			hashes[pos] = deterministicHash64(seed, s.Items[idx].ID)
+		}
+		type randPair struct {
+			idx  int
+			hash uint64
+		}
+		pairs := make([]randPair, len(indices))
+		for pos, idx := range indices {
+			pairs[pos] = randPair{idx: idx, hash: hashes[pos]}
+		}
+		sort.SliceStable(pairs, func(i, j int) bool {
+			if pairs[i].hash != pairs[j].hash {
+				return pairs[i].hash < pairs[j].hash
+			}
+			return s.Items[pairs[i].idx].ID < s.Items[pairs[j].idx].ID
+		})
+		for pos, p := range pairs {
+			indices[pos] = p.idx
+		}
+	} else {
+		ascending := order == "asc"
+		dateSubSort := subSort == "same-day-name" && (sortBy == "captured" || sortBy == "created" || sortBy == "modified")
+		sort.SliceStable(indices, func(i, j int) bool {
+			li, ri := indices[i], indices[j]
+			if dateSubSort {
+				leftDay, rightDay := s.DayKey[li], s.DayKey[ri]
+				if leftDay != rightDay {
+					if ascending {
+						return leftDay < rightDay
+					}
+					return leftDay > rightDay
+				}
+				if s.NameLower[li] != s.NameLower[ri] {
+					return s.NameLower[li] < s.NameLower[ri]
+				}
+				return s.Items[li].ID < s.Items[ri].ID
+			}
+			var cmp int
+			if sortBy == "name" {
+				if s.NameLower[li] < s.NameLower[ri] {
+					cmp = -1
+				} else if s.NameLower[li] > s.NameLower[ri] {
+					cmp = 1
+				}
+			} else if s.Items[li].Modified.Before(s.Items[ri].Modified) {
+				cmp = -1
+			} else if s.Items[li].Modified.After(s.Items[ri].Modified) {
+				cmp = 1
+			} else {
+				cmp = strings.Compare(s.Items[li].ID, s.Items[ri].ID)
+			}
+			if ascending {
+				return cmp < 0
+			}
+			return cmp > 0
+		})
+	}
+
+	if duplicatesOnly && len(indices) > 0 {
+		groupOrder := make([]string, 0)
+		byGroup := make(map[string][]int)
+		for _, idx := range indices {
+			g := s.DuplicateGroups[s.Items[idx].ID]
+			if _, ok := byGroup[g]; !ok {
+				groupOrder = append(groupOrder, g)
+			}
+			byGroup[g] = append(byGroup[g], idx)
+		}
+		grouped := make([]int, 0, len(indices))
+		for _, g := range groupOrder {
+			grouped = append(grouped, byGroup[g]...)
+		}
+		indices = grouped
+	}
+
+	if seed == "" || s.sortCacheCount.Load() < maxSortCacheKeys {
+		if _, loaded := s.sortCache.LoadOrStore(key, indices); !loaded {
+			s.sortCacheCount.Add(1)
+		}
+	}
+	return indices
+}
+
+func deterministicHash64(seed, itemID string) uint64 {
+	// FNV-1a 64-bit over seed + "\x00" + itemID, followed by SplitMix64 finalizer.
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for i := 0; i < len(seed); i++ {
+		h ^= uint64(seed[i])
+		h *= prime64
+	}
+	h ^= 0
+	h *= prime64
+	for i := 0; i < len(itemID); i++ {
+		h ^= uint64(itemID[i])
+		h *= prime64
+	}
+	// SplitMix64 avalanche for uniform random ordering across any seed.
+	h += 0x9e3779b97f4a7c15
+	h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9
+	h = (h ^ (h >> 27)) * 0x94d049bb133111eb
+	return h ^ (h >> 31)
+}
+
+var (
+	staticETagOnce sync.Once
+	staticETagVal  string
+	gzipWriterPool = sync.Pool{
+		New: func() any {
+			w, _ := gzip.NewWriterLevel(io.Discard, gzip.DefaultCompression)
+			return w
+		},
+	}
+	jsonBufPool = sync.Pool{
+		New: func() any {
+			return bufio.NewWriterSize(io.Discard, 32*1024)
+		},
+	}
+	thumbRGBAPool = sync.Pool{
+		New: func() any {
+			return image.NewRGBA(image.Rect(0, 0, 480, 480))
+		},
+	}
+	mediaToolCache sync.Map
+)
+
+type mediaToolCacheEntry struct {
+	path string
+	err  error
+}
+
+func getStaticAssetETag() string {
+	staticETagOnce.Do(func() {
+		h := sha256.New()
+		_ = fs.WalkDir(assets, "web", func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			_, _ = io.WriteString(h, p)
+			if data, rerr := assets.ReadFile(p); rerr == nil {
+				_, _ = h.Write(data)
+			}
+			return nil
+		})
+		staticETagVal = `"` + hex.EncodeToString(h.Sum(nil)[:8]) + `"`
+	})
+	return staticETagVal
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	gz          *gzip.Writer
+	decided     bool
+	useGzip     bool
+	wroteHeader bool
+}
+
+func shouldGzipContentType(ct string) bool {
+	if ct == "" {
+		return false
+	}
+	lower := strings.ToLower(ct)
+	return strings.HasPrefix(lower, "application/json") ||
+		strings.HasPrefix(lower, "text/") ||
+		strings.HasPrefix(lower, "application/javascript") ||
+		strings.HasPrefix(lower, "application/x-javascript") ||
+		strings.HasPrefix(lower, "image/svg+xml")
+}
+
+func (g *gzipResponseWriter) decide(statusCode int) {
+	if g.decided {
+		return
+	}
+	g.decided = true
+	if statusCode == http.StatusNoContent || statusCode == http.StatusNotModified || statusCode < 200 {
+		return
+	}
+	if g.Header().Get("Content-Encoding") != "" {
+		return
+	}
+	if shouldGzipContentType(g.Header().Get("Content-Type")) {
+		g.useGzip = true
+		g.Header().Del("Content-Length")
+		g.Header().Set("Content-Encoding", "gzip")
+		g.Header().Add("Vary", "Accept-Encoding")
+		gw := gzipWriterPool.Get().(*gzip.Writer)
+		gw.Reset(g.ResponseWriter)
+		g.gz = gw
+	}
+}
+
+func (g *gzipResponseWriter) WriteHeader(code int) {
+	if g.wroteHeader {
+		return
+	}
+	g.wroteHeader = true
+	g.decide(code)
+	g.ResponseWriter.WriteHeader(code)
+}
+
+func (g *gzipResponseWriter) Write(b []byte) (int, error) {
+	if !g.wroteHeader {
+		if g.Header().Get("Content-Type") == "" {
+			g.Header().Set("Content-Type", http.DetectContentType(b))
+		}
+		g.WriteHeader(http.StatusOK)
+	}
+	if g.useGzip && g.gz != nil {
+		return g.gz.Write(b)
+	}
+	return g.ResponseWriter.Write(b)
+}
+
+func (g *gzipResponseWriter) Flush() {
+	if g.useGzip && g.gz != nil {
+		_ = g.gz.Flush()
+	}
+	if f, ok := g.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (g *gzipResponseWriter) Close() {
+	if g.gz != nil {
+		_ = g.gz.Close()
+		g.gz.Reset(io.Discard)
+		gzipWriterPool.Put(g.gz)
+		g.gz = nil
+	}
+}
+
+func (g *gzipResponseWriter) Unwrap() http.ResponseWriter {
+	return g.ResponseWriter
 }
 
 func main() {
@@ -124,6 +617,7 @@ func main() {
 	a := &app{
 		st: s, log: slog.Default(), sessions: map[string]time.Time{},
 		cacheDir: *cache, catalogFile: filepath.Join(*data, "catalog.json"), db: indexDB,
+		thumbCache: newThumbLRU(thumbLRUMaxBytes),
 	}
 	for _, p := range strings.Split(*allowed, ",") {
 		if p = strings.TrimSpace(p); p != "" {
@@ -268,20 +762,35 @@ func (a *app) routes(m *http.ServeMux) {
 	m.HandleFunc("/api/settings/roots", a.settingsRoots)
 	m.HandleFunc("/api/settings/reset", a.reset)
 	a.uploadRoutes(m)
-	sub, _ := fs.Sub(assets, "web")
-	m.Handle("/", http.FileServer(http.FS(sub)))
+	initStaticBundle()
+	m.HandleFunc("/", serveStaticAsset)
 }
 func (a *app) security(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "same-origin")
-		w.Header().Set("Cache-Control", "no-store")
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+		if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") &&
+			!strings.HasSuffix(r.URL.Path, "/content") &&
+			!strings.HasSuffix(r.URL.Path, "/thumbnail") {
+			gzw := &gzipResponseWriter{ResponseWriter: w}
+			defer gzw.Close()
+			next.ServeHTTP(gzw, r)
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
 }
 func jsonOut(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	json.NewEncoder(w).Encode(v)
+	bw := jsonBufPool.Get().(*bufio.Writer)
+	bw.Reset(w)
+	_ = json.NewEncoder(bw).Encode(v)
+	_ = bw.Flush()
+	bw.Reset(io.Discard)
+	jsonBufPool.Put(bw)
 }
 func body(r *http.Request, v any) error {
 	r.Body = http.MaxBytesReader(nil, r.Body, 1<<20)
@@ -290,9 +799,10 @@ func body(r *http.Request, v any) error {
 }
 func (a *app) status(w http.ResponseWriter, r *http.Request) {
 	a.st.mu.RLock()
-	foldersRequired := a.st.Password != "" && len(a.st.Roots) == 0
+	setupRequired := a.st.Password == ""
+	foldersRequired := !setupRequired && len(a.st.Roots) == 0
 	a.st.mu.RUnlock()
-	jsonOut(w, map[string]any{"setupRequired": !a.st.ready(), "foldersRequired": foldersRequired, "allowedRoots": a.allowed})
+	jsonOut(w, map[string]any{"setupRequired": setupRequired, "foldersRequired": foldersRequired, "allowedRoots": a.allowed})
 }
 func hash(p string) string {
 	salt := make([]byte, 16)
@@ -342,8 +852,14 @@ func (a *app) setup(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "パスワードと確認用パスワードを同じ内容にしてください。", 400)
 		return
 	}
+	hashed := hash(x.Password)
 	a.st.mu.Lock()
-	a.st.Password = hash(x.Password)
+	if a.st.Password != "" {
+		a.st.mu.Unlock()
+		http.Error(w, "already configured", 409)
+		return
+	}
+	a.st.Password = hashed
 	e := a.st.save()
 	a.st.mu.Unlock()
 	if e != nil {
@@ -355,13 +871,18 @@ func (a *app) setup(w http.ResponseWriter, r *http.Request) {
 }
 func (a *app) login(w http.ResponseWriter, r *http.Request) {
 	var x struct{ Password string }
-	if body(r, &x) != nil || !a.st.ready() {
+	if body(r, &x) != nil {
 		http.Error(w, "invalid credentials", 401)
 		return
 	}
 	a.st.mu.RLock()
-	ok := verify(a.st.Password, x.Password)
+	encoded := a.st.Password
 	a.st.mu.RUnlock()
+	if encoded == "" {
+		http.Error(w, "invalid credentials", 401)
+		return
+	}
+	ok := verify(encoded, x.Password)
 	if !ok {
 		time.Sleep(300 * time.Millisecond)
 		http.Error(w, "invalid credentials", 401)
@@ -384,13 +905,18 @@ func (a *app) authed(w http.ResponseWriter, r *http.Request) bool {
 	if e != nil {
 		return false
 	}
-	a.sessionMu.Lock()
+	now := time.Now()
+	a.sessionMu.RLock()
 	exp, ok := a.sessions[c.Value]
-	if ok && time.Now().After(exp) {
-		delete(a.sessions, c.Value)
+	a.sessionMu.RUnlock()
+	if ok && now.After(exp) {
+		a.sessionMu.Lock()
+		if curExp, still := a.sessions[c.Value]; still && now.After(curExp) {
+			delete(a.sessions, c.Value)
+		}
+		a.sessionMu.Unlock()
 		ok = false
 	}
-	a.sessionMu.Unlock()
 	if !ok {
 		http.Error(w, "login required", 401)
 	}
@@ -510,33 +1036,33 @@ func (a *app) roots(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.st.mu.RLock()
-	defer a.st.mu.RUnlock()
 	// A JSON empty array is part of the UI contract. Encoding a nil slice as
 	// null made the first-run folder screen fail before any folder was added.
 	roots := append([]Root{}, a.st.Roots...)
+	a.st.mu.RUnlock()
 	jsonOut(w, roots)
 }
 func (a *app) addRoot(w http.ResponseWriter, r *http.Request) {
 	if !a.authed(w, r) {
 		return
 	}
-	a.libraryMu.Lock()
-	defer a.libraryMu.Unlock()
 	var x struct{ Path string }
 	if body(r, &x) != nil {
 		http.Error(w, "bad request", 400)
 		return
 	}
+	a.libraryMu.Lock()
 	a.st.mu.RLock()
 	old := append([]Root(nil), a.st.Roots...)
 	a.st.mu.RUnlock()
-	paths := []string{}
+	paths := make([]string, 0, len(old)+1)
 	for _, r := range old {
 		paths = append(paths, r.Path)
 	}
 	paths = append(paths, x.Path)
 	roots, e := a.validRoots(paths)
 	if e != nil {
+		a.libraryMu.Unlock()
 		http.Error(w, e.Error(), 400)
 		return
 	}
@@ -544,6 +1070,7 @@ func (a *app) addRoot(w http.ResponseWriter, r *http.Request) {
 	a.st.Roots = roots
 	e = a.st.save()
 	a.st.mu.Unlock()
+	a.libraryMu.Unlock()
 	if e != nil {
 		http.Error(w, "save failed", 500)
 		return
@@ -555,12 +1082,10 @@ func (a *app) deleteRoot(w http.ResponseWriter, r *http.Request) {
 	if !a.authed(w, r) {
 		return
 	}
-	a.libraryMu.Lock()
-	defer a.libraryMu.Unlock()
 	key := strings.TrimPrefix(r.URL.Path, "/api/roots/")
+	a.libraryMu.Lock()
 	a.st.mu.Lock()
-	defer a.st.mu.Unlock()
-	out := []Root{}
+	out := make([]Root, 0, len(a.st.Roots))
 	for _, x := range a.st.Roots {
 		if x.ID != key {
 			out = append(out, x)
@@ -568,6 +1093,8 @@ func (a *app) deleteRoot(w http.ResponseWriter, r *http.Request) {
 	}
 	a.st.Roots = out
 	_ = a.st.save()
+	a.st.mu.Unlock()
+	a.libraryMu.Unlock()
 	go a.rescan(context.Background())
 	jsonOut(w, out)
 }
@@ -609,7 +1136,11 @@ func (a *app) loadCatalog() {
 			}
 		}
 	}
-	a.items = a.withoutTrash(items, true)
+	cleaned := a.withoutTrash(items, true)
+	a.scanMu.Lock()
+	a.items = cleaned
+	a.publishSnapshotLocked()
+	a.scanMu.Unlock()
 }
 
 func (a *app) importLegacyCatalog() []Item {
@@ -670,14 +1201,31 @@ func (a *app) runScan(ctx context.Context) {
 	a.st.mu.RLock()
 	roots := append([]Root(nil), a.st.Roots...)
 	a.st.mu.RUnlock()
+
 	a.scanMu.Lock()
 	existing := make(map[string]Item, len(a.items))
 	for _, item := range a.items {
 		existing[item.ID] = item
 	}
 	a.scanMu.Unlock()
-	scanID := strconv.FormatInt(time.Now().UnixNano(), 36)
-	successfulRoots := make([]string, 0, len(roots))
+
+	configuredRoots := make(map[string]bool, len(roots))
+	for _, r := range roots {
+		configuredRoots[r.ID] = true
+	}
+
+	successfulRoots := make(map[string]bool, len(roots))
+	scannedItems := make([]Item, 0, len(existing))
+	var scanDoneCount atomic.Int64
+
+	workers := runtime.NumCPU() * 2
+	if workers > 16 {
+		workers = 16
+	}
+	if workers < 2 {
+		workers = 2
+	}
+
 	for _, root := range roots {
 		if ctx.Err() != nil {
 			break
@@ -687,109 +1235,164 @@ func (a *app) runScan(ctx context.Context) {
 			a.addScanError(fmt.Sprintf("%s: unavailable", root.Name))
 			continue
 		}
-		rootFailed := false
-		batch := make([]Item, 0, 200)
-		flush := func() bool {
-			if len(batch) == 0 {
-				return true
+
+		var (
+			rootFailed atomic.Bool
+			itemsMu    sync.Mutex
+			rootItems  []Item
+			walkWg     sync.WaitGroup
+			dirCh      = make(chan string, 1024)
+		)
+
+		enqueue := func(dir string) {
+			walkWg.Add(1)
+			select {
+			case dirCh <- dir:
+			default:
+				go func(d string) {
+					dirCh <- d
+				}(dir)
 			}
-			if err := stageIndexedItems(a.db, scanID, batch); err != nil {
-				a.addScanError(fmt.Sprintf("%s: %v", root.Name, err))
-				rootFailed = true
-				return false
-			}
-			batch = batch[:0]
-			return true
 		}
-		walkErr := filepath.WalkDir(root.Path, func(path string, d fs.DirEntry, e error) error {
-			if ctx.Err() != nil {
-				rootFailed = true
-				return fs.SkipAll
-			}
-			if e != nil {
-				rootFailed = true
-				a.addScanError(fmt.Sprintf("%s: %v", root.Name, e))
-				if d != nil && d.IsDir() {
-					return fs.SkipDir
+
+		var workerWg sync.WaitGroup
+		workerWg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer workerWg.Done()
+				for dir := range dirCh {
+					func() {
+						defer walkWg.Done()
+						if ctx.Err() != nil {
+							rootFailed.Store(true)
+							return
+						}
+						entries, err := os.ReadDir(dir)
+						if err != nil {
+							rootFailed.Store(true)
+							a.addScanError(fmt.Sprintf("%s: %v", root.Name, err))
+							return
+						}
+						var local []Item
+						for _, d := range entries {
+							if ctx.Err() != nil {
+								rootFailed.Store(true)
+								return
+							}
+							name := d.Name()
+							fullPath := filepath.Join(dir, name)
+							if d.IsDir() {
+								if !isTrashPath(fullPath) {
+									enqueue(fullPath)
+								}
+								continue
+							}
+							if d.Type()&os.ModeSymlink != 0 || isTrashPath(fullPath) {
+								continue
+							}
+							k := kind(name)
+							if k == "" {
+								continue
+							}
+							finfo, err := d.Info()
+							if err != nil || !finfo.Mode().IsRegular() {
+								continue
+							}
+							rel, err := filepath.Rel(root.Path, fullPath)
+							if err != nil {
+								continue
+							}
+							done := int(scanDoneCount.Add(1))
+							if done&63 == 0 {
+								a.scanMu.Lock()
+								a.scanDone = done
+								a.scanMu.Unlock()
+							}
+							itemID := stableID(root.ID, rel)
+							width, height := 0, 0
+							if old, ok := existing[itemID]; ok && old.Size == finfo.Size() && old.Modified.Equal(finfo.ModTime()) && old.Width > 0 && old.Height > 0 {
+								width, height = old.Width, old.Height
+							} else {
+								width, height = mediaDimensions(fullPath, k)
+							}
+							local = append(local, Item{
+								ID: itemID, RootID: root.ID, Path: fullPath, Name: name,
+								Kind: k, Size: finfo.Size(), Modified: finfo.ModTime(), Width: width, Height: height,
+							})
+						}
+						if len(local) > 0 {
+							itemsMu.Lock()
+							rootItems = append(rootItems, local...)
+							itemsMu.Unlock()
+						}
+					}()
 				}
-				return nil
-			}
-			if d.IsDir() {
-				if isTrashPath(path) {
-					return fs.SkipDir
-				}
-				return nil
-			}
-			if d.Type()&os.ModeSymlink != 0 || isTrashPath(path) {
-				return nil
-			}
-			k := kind(d.Name())
-			if k == "" {
-				return nil
-			}
-			info, e := d.Info()
-			if e != nil {
-				return nil
-			}
-			if !info.Mode().IsRegular() {
-				return nil
-			}
-			rel, e := filepath.Rel(root.Path, path)
-			if e != nil {
-				return nil
-			}
-			a.scanMu.Lock()
-			a.scanDone++
-			a.scanMu.Unlock()
-			width, height := 0, 0
-			id := stableID(root.ID, rel)
-			if old, ok := existing[id]; ok && old.Size == info.Size() && old.Modified.Equal(info.ModTime()) && old.Width > 0 && old.Height > 0 {
-				width, height = old.Width, old.Height
-			} else {
-				width, height = mediaDimensions(path, k)
-			}
-			batch = append(batch, Item{
-				ID: id, RootID: root.ID, Path: path, Name: d.Name(),
-				Kind: k, Size: info.Size(), Modified: info.ModTime(), Width: width, Height: height,
-			})
-			if len(batch) >= cap(batch) && !flush() {
-				return fs.SkipAll
-			}
-			return nil
-		})
-		if walkErr != nil && !errors.Is(walkErr, fs.SkipAll) {
-			rootFailed = true
-			a.addScanError(fmt.Sprintf("%s: %v", root.Name, walkErr))
+			}()
 		}
-		if !rootFailed && flush() {
-			successfulRoots = append(successfulRoots, root.ID)
-		} else {
-			_ = discardStagedRoot(a.db, scanID, root.ID)
+
+		enqueue(root.Path)
+		walkWg.Wait()
+		close(dirCh)
+		workerWg.Wait()
+
+		if !rootFailed.Load() && ctx.Err() == nil {
+			successfulRoots[root.ID] = true
+			scannedItems = append(scannedItems, rootItems...)
 		}
 	}
+
 	a.scanMu.Lock()
 	a.scanPhase = "committing"
+	a.scanDone = int(scanDoneCount.Load())
 	a.scanMu.Unlock()
-	if len(roots) == 0 {
-		if err := replaceIndexedItems(a.db, nil); err != nil {
-			a.addScanError(err.Error())
-		}
-	} else if len(successfulRoots) > 0 {
-		if err := commitStagedScan(a.db, scanID, successfulRoots); err != nil {
-			a.addScanError(err.Error())
+
+	// Compute delta against existing indexed items while preserving offline/failed roots.
+	nextItems := make([]Item, 0, len(scannedItems)+len(existing))
+	seenScanned := make(map[string]struct{}, len(scannedItems))
+	var toUpsert []Item
+	var toDelete []string
+
+	for _, it := range scannedItems {
+		seenScanned[it.ID] = struct{}{}
+		nextItems = append(nextItems, it)
+		old, ok := existing[it.ID]
+		if !ok || old.RootID != it.RootID || old.Path != it.Path || old.Name != it.Name ||
+			old.Kind != it.Kind || old.Size != it.Size || !old.Modified.Equal(it.Modified) ||
+			old.Width != it.Width || old.Height != it.Height {
+			toUpsert = append(toUpsert, it)
 		}
 	}
-	_ = discardScan(a.db, scanID)
-	found, err := loadIndexedItems(a.db)
-	if err != nil {
+
+	if len(roots) == 0 {
+		for itemID := range existing {
+			toDelete = append(toDelete, itemID)
+		}
+	} else {
+		for itemID, old := range existing {
+			if _, ok := seenScanned[itemID]; ok {
+				continue
+			}
+			if !configuredRoots[old.RootID] || successfulRoots[old.RootID] {
+				toDelete = append(toDelete, itemID)
+			} else {
+				// Root was unavailable or failed during scan: preserve previous index entries.
+				nextItems = append(nextItems, old)
+			}
+		}
+	}
+
+	if err := commitScanDelta(a.db, toUpsert, toDelete); err != nil {
 		a.addScanError(err.Error())
 		return
 	}
+
+	cleaned := a.withoutTrash(nextItems, false)
 	a.scanMu.Lock()
-	a.items = a.withoutTrash(found, false)
+	a.items = cleaned
 	a.duplicateGroups = nil
-	a.scanDone = len(found)
-	a.scanTotal = len(found)
+	a.scanDone = len(cleaned)
+	a.scanTotal = len(cleaned)
+	a.publishSnapshotLocked()
 	a.scanMu.Unlock()
 	a.libraryMu.Unlock()
 	locked = false
@@ -847,8 +1450,13 @@ func (a *app) addScanError(message string) {
 }
 
 func stableID(root, rel string) string {
-	h := sha256.Sum256([]byte(root + "\x00" + rel))
-	return base64.RawURLEncoding.EncodeToString(h[:12])
+	h := sha256.New()
+	_, _ = io.WriteString(h, root)
+	_, _ = h.Write([]byte{0})
+	_, _ = io.WriteString(h, rel)
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return base64.RawURLEncoding.EncodeToString(sum[:12])
 }
 func (a *app) index(w http.ResponseWriter, r *http.Request) {
 	if !a.authed(w, r) {
@@ -858,8 +1466,15 @@ func (a *app) index(w http.ResponseWriter, r *http.Request) {
 	scanPending := a.uploadRescanPending || a.uploadRescanRunning
 	a.uploadRescanMu.Unlock()
 	a.scanMu.Lock()
-	defer a.scanMu.Unlock()
-	jsonOut(w, map[string]any{
+	percent := 100
+	if a.scanTotal == 0 {
+		if a.scanning {
+			percent = 0
+		}
+	} else {
+		percent = a.scanDone * 100 / a.scanTotal
+	}
+	payload := map[string]any{
 		"scanning": a.scanning, "scanPending": scanPending, "phase": a.scanPhase, "done": a.scanDone, "total": a.scanTotal,
 		"errors":       append([]string(nil), a.scanErrors...),
 		"thumbnailing": a.thumbnailing, "thumbnailDone": a.thumbDone,
@@ -869,15 +1484,10 @@ func (a *app) index(w http.ResponseWriter, r *http.Request) {
 		"thumbnailCleanupTotal": a.thumbCleanupTotal, "thumbnailCleanupRemoved": a.thumbCleanupRemoved,
 		"thumbnailCleanupErrors":       a.thumbCleanupErrors,
 		"thumbnailCleanupErrorDetails": append([]string(nil), a.thumbCleanupErrorDetails...),
-		"percent": func() int {
-			if a.scanTotal == 0 {
-				if a.scanning {
-					return 0
-				}
-				return 100
-			}
-			return a.scanDone * 100 / a.scanTotal
-		}()})
+		"percent":                      percent,
+	}
+	a.scanMu.Unlock()
+	jsonOut(w, payload)
 }
 func (a *app) rescanAPI(w http.ResponseWriter, r *http.Request) {
 	if !a.authed(w, r) {
@@ -900,60 +1510,36 @@ func (a *app) media(w http.ResponseWriter, r *http.Request) {
 	if !a.authed(w, r) {
 		return
 	}
-	filter := r.URL.Query().Get("filter")
-	condition := r.URL.Query().Get("condition")
+	q := r.URL.Query()
+	filter := q.Get("filter")
+	condition := q.Get("condition")
 	// Keep requests from older cached clients compatible with the split filters.
 	if filter == "duplicates" {
 		filter = ""
-		if !r.URL.Query().Has("condition") {
+		if !q.Has("condition") {
 			condition = "duplicates"
 		}
 	}
-	duplicatesOnly := condition == "duplicates"
-	sortBy := r.URL.Query().Get("sort")
-	subSort := r.URL.Query().Get("subsort")
-	order := r.URL.Query().Get("order")
-	a.scanMu.Lock()
-	items := append([]Item(nil), a.items...)
-	var groups map[string]string
-	if duplicatesOnly {
-		groups = make(map[string]string, len(a.duplicateGroups))
-		for id, group := range a.duplicateGroups {
-			groups[id] = group
-		}
-	}
-	a.scanMu.Unlock()
-	var counts map[string]int
-	if duplicatesOnly {
-		counts = duplicateCounts(items, groups)
-	}
-	out := items[:0]
-	for _, x := range items {
-		if isTrashPath(x.Path) || (duplicatesOnly && counts[groups[x.ID]] < 2) {
-			continue
-		}
-		if filter == "video" && x.Kind != "video" {
-			continue
-		}
-		if filter == "image" && x.Kind == "video" {
-			continue
-		}
-		out = append(out, x)
-	}
-	sortItems(out, sortBy, order, r.URL.Query().Get("seed"), subSort)
-	if duplicatesOnly {
-		// Preserve the requested order within groups, and the first occurrence's
-		// order between groups. Pagination happens after grouping.
-		out = groupDuplicateItems(out, groups)
-	}
-	total := len(out)
-	if r.URL.Query().Get("snapshot") == "1" {
+	sortBy := q.Get("sort")
+	subSort := q.Get("subsort")
+	order := q.Get("order")
+	seed := q.Get("seed")
+
+	snap := a.snapshot()
+	indices := snap.getSortedIndices(filter, condition, sortBy, order, subSort, seed)
+	total := len(indices)
+
+	if q.Get("snapshot") == "1" {
 		// Refresh clients can replace the complete list from one consistent snapshot.
-		jsonOut(w, map[string]any{"items": out, "total": total, "nextOffset": -1})
+		page := make([]Item, total)
+		for i, idx := range indices {
+			page[i] = snap.Items[idx]
+		}
+		jsonOut(w, map[string]any{"items": page, "total": total, "nextOffset": -1})
 		return
 	}
-	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	offset, _ := strconv.Atoi(q.Get("offset"))
+	limit, _ := strconv.Atoi(q.Get("limit"))
 	if offset < 0 {
 		offset = 0
 	}
@@ -971,44 +1557,86 @@ func (a *app) media(w http.ResponseWriter, r *http.Request) {
 	if end < total {
 		next = end
 	}
-	jsonOut(w, map[string]any{"items": out[offset:end], "total": total, "nextOffset": next})
+	page := make([]Item, end-offset)
+	for i, idx := range indices[offset:end] {
+		page[i] = snap.Items[idx]
+	}
+	jsonOut(w, map[string]any{"items": page, "total": total, "nextOffset": next})
 }
 
 func sortItems(items []Item, sortBy, order, seed, subSort string) {
+	n := len(items)
+	if n <= 1 {
+		return
+	}
 	if sortBy == "random" {
-		keys := make(map[string][sha256.Size]byte, len(items))
-		for _, item := range items {
-			keys[item.ID] = sha256.Sum256([]byte(seed + "\x00" + item.ID))
+		type randEntry struct {
+			hash uint64
+			item Item
 		}
-		sort.SliceStable(items, func(i, j int) bool {
-			left, right := keys[items[i].ID], keys[items[j].ID]
-			if cmp := bytes.Compare(left[:], right[:]); cmp != 0 {
-				return cmp < 0
+		entries := make([]randEntry, n)
+		for i := range items {
+			entries[i] = randEntry{hash: deterministicHash64(seed, items[i].ID), item: items[i]}
+		}
+		sort.SliceStable(entries, func(i, j int) bool {
+			if entries[i].hash != entries[j].hash {
+				return entries[i].hash < entries[j].hash
 			}
-			return items[i].ID < items[j].ID
+			return entries[i].item.ID < entries[j].item.ID
 		})
+		for i := range entries {
+			items[i] = entries[i].item
+		}
 		return
 	}
 	ascending := order == "asc"
 	dateSubSort := subSort == "same-day-name" && (sortBy == "captured" || sortBy == "created" || sortBy == "modified")
-	sort.SliceStable(items, func(i, j int) bool {
-		if dateSubSort {
-			leftDay, rightDay := calendarDayKey(items[i].Modified), calendarDayKey(items[j].Modified)
-			if leftDay != rightDay {
-				if ascending {
-					return leftDay < rightDay
-				}
-				return leftDay > rightDay
+	if dateSubSort || sortBy == "name" {
+		type keyEntry struct {
+			day       int
+			nameLower string
+			item      Item
+		}
+		entries := make([]keyEntry, n)
+		for i := range items {
+			e := keyEntry{nameLower: strings.ToLower(items[i].Name), item: items[i]}
+			if dateSubSort {
+				e.day = calendarDayKey(items[i].Modified)
 			}
-			if cmp := strings.Compare(strings.ToLower(items[i].Name), strings.ToLower(items[j].Name)); cmp != 0 {
+			entries[i] = e
+		}
+		sort.SliceStable(entries, func(i, j int) bool {
+			if dateSubSort {
+				if entries[i].day != entries[j].day {
+					if ascending {
+						return entries[i].day < entries[j].day
+					}
+					return entries[i].day > entries[j].day
+				}
+				if entries[i].nameLower != entries[j].nameLower {
+					return entries[i].nameLower < entries[j].nameLower
+				}
+				return entries[i].item.ID < entries[j].item.ID
+			}
+			var cmp int
+			if entries[i].nameLower < entries[j].nameLower {
+				cmp = -1
+			} else if entries[i].nameLower > entries[j].nameLower {
+				cmp = 1
+			}
+			if ascending {
 				return cmp < 0
 			}
-			return items[i].ID < items[j].ID
+			return cmp > 0
+		})
+		for i := range entries {
+			items[i] = entries[i].item
 		}
+		return
+	}
+	sort.SliceStable(items, func(i, j int) bool {
 		var cmp int
-		if sortBy == "name" {
-			cmp = strings.Compare(strings.ToLower(items[i].Name), strings.ToLower(items[j].Name))
-		} else if items[i].Modified.Before(items[j].Modified) {
+		if items[i].Modified.Before(items[j].Modified) {
 			cmp = -1
 		} else if items[i].Modified.After(items[j].Modified) {
 			cmp = 1
@@ -1035,17 +1663,14 @@ func (a *app) mediaByID(w http.ResponseWriter, r *http.Request) {
 	if len(parts) == 0 {
 		return
 	}
-	var it *Item
-	a.scanMu.Lock()
-	for i := range a.items {
-		if a.items[i].ID == parts[0] {
-			x := a.items[i]
-			it = &x
-			break
-		}
+	snap := a.snapshot()
+	idx, ok := snap.ByID[parts[0]]
+	if !ok {
+		http.NotFound(w, r)
+		return
 	}
-	a.scanMu.Unlock()
-	if it == nil || isTrashPath(it.Path) {
+	it := snap.Items[idx]
+	if isTrashPath(it.Path) {
 		http.NotFound(w, r)
 		return
 	}
@@ -1053,81 +1678,125 @@ func (a *app) mediaByID(w http.ResponseWriter, r *http.Request) {
 		a.trashMedia(w, r, it.ID)
 		return
 	}
-	// An old thumbnail must not remain accessible after the source is moved.
-	if _, err := os.Stat(it.Path); errors.Is(err, os.ErrNotExist) {
-		http.NotFound(w, r)
+	if len(parts) == 2 && parts[1] == "thumbnail" {
+		a.thumbnail(w, r, it, snap.ThumbKey[idx])
 		return
 	}
-	if len(parts) == 1 {
-		jsonOut(w, it)
+	if len(parts) == 2 && parts[1] == "neighbors" {
+		a.neighbors(w, r, it.ID)
 		return
 	}
-	if parts[1] == "content" {
+	if len(parts) == 2 && parts[1] == "content" {
 		f, e := os.Open(it.Path)
 		if e != nil {
 			http.NotFound(w, r)
 			return
 		}
 		defer f.Close()
-		info, _ := f.Stat()
+		info, e := f.Stat()
+		if e != nil {
+			http.NotFound(w, r)
+			return
+		}
 		typ := mime.TypeByExtension(filepath.Ext(it.Path))
 		if typ == "" {
 			typ = "application/octet-stream"
 		}
 		w.Header().Set("Content-Type", typ)
-		w.Header().Set("Cache-Control", "private, no-cache")
+		if r.URL.Query().Get("v") != "" {
+			w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "private, no-cache")
+		}
+		w.Header().Set("ETag", `"`+snap.ThumbKey[idx]+`"`)
 		if r.URL.Query().Get("download") == "1" {
 			w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": it.Name}))
 		}
 		http.ServeContent(w, r, it.Name, info.ModTime(), f)
 		return
 	}
-	if parts[1] == "thumbnail" {
-		a.thumbnail(w, r, *it)
-		return
-	}
-	if parts[1] == "neighbors" {
-		a.neighbors(w, r, it.ID)
+	if len(parts) == 1 {
+		if _, err := os.Stat(it.Path); errors.Is(err, os.ErrNotExist) {
+			http.NotFound(w, r)
+			return
+		}
+		jsonOut(w, &it)
 		return
 	}
 	http.NotFound(w, r)
 }
 
-func (a *app) thumbnail(w http.ResponseWriter, r *http.Request, it Item) {
-	key, path := a.thumbnailPath(it)
-	a.thumbMu.Lock()
-	defer a.thumbMu.Unlock()
-	if _, err := os.Stat(path); err != nil {
-		var makeErr error
+func (a *app) thumbnail(w http.ResponseWriter, r *http.Request, it Item, precomputedKey string) {
+	key := precomputedKey
+	if key == "" {
+		key = thumbnailKey(it)
+	}
+	etag := `"` + key + `"`
+	w.Header().Set("ETag", etag)
+	if r.URL.Query().Get("v") != "" {
+		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	} else {
+		w.Header().Set("Cache-Control", "private, max-age=86400")
+	}
+	if r.Header.Get("If-None-Match") == etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	cache := a.getThumbCache()
+	if data, ok := cache.Get(key); ok {
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		_, _ = w.Write(data)
+		return
+	}
+
+	path := filepath.Join(a.cacheDir, key)
+	if data, err := os.ReadFile(path); err == nil {
+		cache.Put(key, data)
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		_, _ = w.Write(data)
+		return
+	}
+
+	// Singleflight generation per thumbnail key; no global lock.
+	makeErr := a.thumbFlight.Do(key, func() error {
+		if _, err := os.Stat(path); err == nil {
+			return nil
+		}
 		if it.Kind == "video" {
-			ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
-			makeErr = makeVideoThumbnail(ctx, it.Path, path)
-			cancel()
-		} else {
-			makeErr = makeImageThumbnail(it.Path, path)
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+			return makeVideoThumbnail(ctx, it.Path, path)
 		}
-		if makeErr != nil {
-			a.log.Warn("thumbnail generation failed", "path", it.Path, "error", makeErr)
-		}
+		return makeImageThumbnail(it.Path, path)
+	})
+	if makeErr != nil {
+		a.log.Warn("thumbnail generation failed", "path", it.Path, "error", makeErr)
 	}
-	f, err := os.Open(path)
+
+	data, err := os.ReadFile(path)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
+	cache.Put(key, data)
 	w.Header().Set("Content-Type", "image/jpeg")
-	w.Header().Set("Cache-Control", "private, max-age=86400")
-	http.ServeContent(w, r, key, info.ModTime(), f)
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	_, _ = w.Write(data)
 }
 
 func thumbnailKey(it Item) string {
-	return fmt.Sprintf("%s-%d-%d.jpg", it.ID, it.Size, it.Modified.UnixNano())
+	var buf [96]byte
+	b := buf[:0]
+	b = append(b, it.ID...)
+	b = append(b, '-')
+	b = strconv.AppendInt(b, it.Size, 10)
+	b = append(b, '-')
+	b = strconv.AppendInt(b, it.Modified.UnixNano(), 10)
+	b = append(b, ".jpg"...)
+	return string(b)
 }
 
 func (a *app) thumbnailPath(it Item) (string, string) {
@@ -1203,12 +1872,10 @@ func (a *app) cleanupThumbnailsAPI(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *app) cleanupThumbnails() {
-	a.scanMu.Lock()
-	items := append([]Item(nil), a.items...)
-	a.scanMu.Unlock()
-	valid := make(map[string]struct{}, len(items))
-	for _, item := range items {
-		valid[thumbnailKey(item)] = struct{}{}
+	snap := a.snapshot()
+	valid := make(map[string]struct{}, len(snap.ThumbKey))
+	for _, key := range snap.ThumbKey {
+		valid[key] = struct{}{}
 	}
 	entries, err := os.ReadDir(a.cacheDir)
 	if err != nil {
@@ -1228,13 +1895,15 @@ func (a *app) cleanupThumbnails() {
 	a.scanMu.Lock()
 	a.thumbCleanupTotal = len(candidates)
 	a.scanMu.Unlock()
-	a.thumbMu.Lock()
-	defer a.thumbMu.Unlock()
+
+	cache := a.getThumbCache()
 	for _, entry := range candidates {
-		_, keep := valid[entry.Name()]
+		name := entry.Name()
+		_, keep := valid[name]
 		var removeErr error
 		if !keep {
-			removeErr = os.Remove(filepath.Join(a.cacheDir, entry.Name()))
+			removeErr = os.Remove(filepath.Join(a.cacheDir, name))
+			cache.Delete(name)
 		}
 		a.scanMu.Lock()
 		a.thumbCleanupDone++
@@ -1244,7 +1913,7 @@ func (a *app) cleanupThumbnails() {
 		if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 			a.thumbCleanupErrors++
 			if len(a.thumbCleanupErrorDetails) < 5 {
-				a.thumbCleanupErrorDetails = append(a.thumbCleanupErrorDetails, fmt.Sprintf("%s: %v", entry.Name(), removeErr))
+				a.thumbCleanupErrorDetails = append(a.thumbCleanupErrorDetails, fmt.Sprintf("%s: %v", name, removeErr))
 			}
 		}
 		a.scanMu.Unlock()
@@ -1263,19 +1932,30 @@ func (a *app) regenerateThumbnails() {
 }
 
 func (a *app) generateThumbnails(regenerate bool) {
+	snap := a.snapshot()
+	items := snap.Items
 	a.scanMu.Lock()
-	items := append([]Item(nil), a.items...)
 	a.thumbDone = 0
 	a.thumbErrors = 0
 	a.thumbErrorDetails = nil
 	a.scanMu.Unlock()
+
 	ffmpegPath, ffmpegErr := findMediaTool("ffmpeg")
 	targets := items
 	if !regenerate {
+		existing := make(map[string]struct{})
+		if entries, err := os.ReadDir(a.cacheDir); err == nil {
+			existing = make(map[string]struct{}, len(entries))
+			for _, e := range entries {
+				if !e.IsDir() {
+					existing[e.Name()] = struct{}{}
+				}
+			}
+		}
 		targets = make([]Item, 0, len(items))
-		for _, item := range items {
-			_, path := a.thumbnailPath(item)
-			if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		for i, item := range items {
+			key := snap.ThumbKey[i]
+			if _, ok := existing[key]; !ok {
 				targets = append(targets, item)
 			}
 		}
@@ -1283,26 +1963,59 @@ func (a *app) generateThumbnails(regenerate bool) {
 	a.scanMu.Lock()
 	a.thumbTotal = len(targets)
 	a.scanMu.Unlock()
-	for _, item := range targets {
-		_, target := a.thumbnailPath(item)
-		a.thumbMu.Lock()
-		_, statErr := os.Stat(target)
-		var err error
-		if regenerate || errors.Is(statErr, os.ErrNotExist) {
-			err = a.generateThumbnailFile(item, target, regenerate, ffmpegPath, ffmpegErr)
+
+	if len(targets) > 0 {
+		workers := runtime.NumCPU()
+		if workers < 1 {
+			workers = 1
 		}
-		a.thumbMu.Unlock()
-		a.scanMu.Lock()
-		a.thumbDone++
-		if err != nil {
-			a.thumbErrors++
-			if len(a.thumbErrorDetails) < 5 {
-				a.thumbErrorDetails = append(a.thumbErrorDetails, fmt.Sprintf("%s: %v", item.Name, err))
-			}
-			a.log.Warn("bulk thumbnail generation failed", "path", item.Path, "error", err)
+		if workers > len(targets) {
+			workers = len(targets)
 		}
-		a.scanMu.Unlock()
+		ch := make(chan Item, len(targets))
+		for _, item := range targets {
+			ch <- item
+		}
+		close(ch)
+
+		cache := a.getThumbCache()
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for item := range ch {
+					key, target := a.thumbnailPath(item)
+					var err error
+					if regenerate {
+						err = a.generateThumbnailFile(item, target, true, ffmpegPath, ffmpegErr)
+						if err == nil {
+							cache.Delete(key)
+						}
+					} else {
+						err = a.thumbFlight.Do(key, func() error {
+							if _, statErr := os.Stat(target); statErr == nil {
+								return nil
+							}
+							return a.generateThumbnailFile(item, target, false, ffmpegPath, ffmpegErr)
+						})
+					}
+					a.scanMu.Lock()
+					a.thumbDone++
+					if err != nil {
+						a.thumbErrors++
+						if len(a.thumbErrorDetails) < 5 {
+							a.thumbErrorDetails = append(a.thumbErrorDetails, fmt.Sprintf("%s: %v", item.Name, err))
+						}
+						a.log.Warn("bulk thumbnail generation failed", "path", item.Path, "error", err)
+					}
+					a.scanMu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
 	}
+
 	a.scanMu.Lock()
 	a.thumbnailing = false
 	a.scanMu.Unlock()
@@ -1342,6 +2055,99 @@ func (a *app) generateThumbnailFile(item Item, target string, replace bool, ffmp
 	return os.Rename(output, target)
 }
 
+// boxDownscale performs fast integer-factor box averaging to bring large images
+// close to the target thumbnail dimensions before final bilinear resampling.
+func boxDownscale(src image.Image, factor int) *image.RGBA {
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	nw, nh := w/factor, h/factor
+	if nw < 1 {
+		nw = 1
+	}
+	if nh < 1 {
+		nh = 1
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
+	area := uint32(factor * factor)
+
+	switch img := src.(type) {
+	case *image.RGBA:
+		for y := 0; y < nh; y++ {
+			sy0 := b.Min.Y + y*factor
+			dstRow := y * dst.Stride
+			for x := 0; x < nw; x++ {
+				sx0 := b.Min.X + x*factor
+				var sr, sg, sb, sa uint32
+				for dy := 0; dy < factor; dy++ {
+					off := img.PixOffset(sx0, sy0+dy)
+					for dx := 0; dx < factor; dx++ {
+						sr += uint32(img.Pix[off])
+						sg += uint32(img.Pix[off+1])
+						sb += uint32(img.Pix[off+2])
+						sa += uint32(img.Pix[off+3])
+						off += 4
+					}
+				}
+				dOff := dstRow + x*4
+				dst.Pix[dOff] = uint8(sr / area)
+				dst.Pix[dOff+1] = uint8(sg / area)
+				dst.Pix[dOff+2] = uint8(sb / area)
+				dst.Pix[dOff+3] = uint8(sa / area)
+			}
+		}
+	case *image.YCbCr:
+		for y := 0; y < nh; y++ {
+			sy0 := b.Min.Y + y*factor
+			dstRow := y * dst.Stride
+			for x := 0; x < nw; x++ {
+				sx0 := b.Min.X + x*factor
+				var sr, sg, sb uint32
+				for dy := 0; dy < factor; dy++ {
+					sy := sy0 + dy
+					for dx := 0; dx < factor; dx++ {
+						sx := sx0 + dx
+						yi := img.YOffset(sx, sy)
+						ci := img.COffset(sx, sy)
+						r, g, bl := color.YCbCrToRGB(img.Y[yi], img.Cb[ci], img.Cr[ci])
+						sr += uint32(r)
+						sg += uint32(g)
+						sb += uint32(bl)
+					}
+				}
+				dOff := dstRow + x*4
+				dst.Pix[dOff] = uint8(sr / area)
+				dst.Pix[dOff+1] = uint8(sg / area)
+				dst.Pix[dOff+2] = uint8(sb / area)
+				dst.Pix[dOff+3] = 255
+			}
+		}
+	default:
+		for y := 0; y < nh; y++ {
+			sy0 := b.Min.Y + y*factor
+			dstRow := y * dst.Stride
+			for x := 0; x < nw; x++ {
+				sx0 := b.Min.X + x*factor
+				var sr, sg, sb, sa uint32
+				for dy := 0; dy < factor; dy++ {
+					for dx := 0; dx < factor; dx++ {
+						r, g, bl, al := src.At(sx0+dx, sy0+dy).RGBA()
+						sr += r >> 8
+						sg += g >> 8
+						sb += bl >> 8
+						sa += al >> 8
+					}
+				}
+				dOff := dstRow + x*4
+				dst.Pix[dOff] = uint8(sr / area)
+				dst.Pix[dOff+1] = uint8(sg / area)
+				dst.Pix[dOff+2] = uint8(sb / area)
+				dst.Pix[dOff+3] = uint8(sa / area)
+			}
+		}
+	}
+	return dst
+}
+
 func makeImageThumbnail(source, target string) error {
 	f, err := os.Open(source)
 	if err != nil {
@@ -1357,30 +2163,71 @@ func makeImageThumbnail(source, target string) error {
 	if w <= 0 || h <= 0 {
 		return errors.New("invalid image dimensions")
 	}
-	max := 480
+	const maxDim = 480
 	tw, th := w, h
-	if tw > max || th > max {
+	if tw > maxDim || th > maxDim {
 		if tw >= th {
-			th = th * max / tw
-			tw = max
+			th = th * maxDim / tw
+			tw = maxDim
 		} else {
-			tw = tw * max / th
-			th = max
+			tw = tw * maxDim / th
+			th = maxDim
 		}
 	}
-	dst := image.NewRGBA(image.Rect(0, 0, tw, th))
-	xdraw.CatmullRom.Scale(dst, dst.Bounds(), img, b, xdraw.Over, nil)
-	tmp := target + ".tmp"
+	if tw < 1 {
+		tw = 1
+	}
+	if th < 1 {
+		th = 1
+	}
+
+	// Stage 1: integer box downsampling when scale factor >= 2.
+	srcImg := img
+	srcBounds := b
+	if w >= tw*2 && h >= th*2 {
+		factor := w / tw
+		if hf := h / th; hf < factor {
+			factor = hf
+		}
+		if factor >= 2 {
+			// Pick largest power-of-two factor (2, 4, 8) <= factor to keep sharp detail for BiLinear.
+			step := 2
+			if factor >= 8 {
+				step = 8
+			} else if factor >= 4 {
+				step = 4
+			}
+			down := boxDownscale(img, step)
+			srcImg = down
+			srcBounds = down.Bounds()
+		}
+	}
+
+	// Stage 2: BiLinear resize into pooled RGBA buffer.
+	poolImg := thumbRGBAPool.Get().(*image.RGBA)
+	defer thumbRGBAPool.Put(poolImg)
+	dst := poolImg.SubImage(image.Rect(0, 0, tw, th)).(*image.RGBA)
+	xdraw.BiLinear.Scale(dst, dst.Bounds(), srcImg, srcBounds, xdraw.Src, nil)
+
+	tmp := target + ".tmp." + id()
 	out, err := os.Create(tmp)
 	if err != nil {
 		return err
 	}
-	err = jpeg.Encode(out, dst, &jpeg.Options{Quality: 82})
+	bw := bufio.NewWriterSize(out, 64*1024)
+	err = jpeg.Encode(bw, dst, &jpeg.Options{Quality: 76})
+	flushErr := bw.Flush()
 	closeErr := out.Close()
 	if err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
+	if flushErr != nil {
+		_ = os.Remove(tmp)
+		return flushErr
+	}
 	if closeErr != nil {
+		_ = os.Remove(tmp)
 		return closeErr
 	}
 	return os.Rename(tmp, target)
@@ -1395,9 +2242,14 @@ func makeVideoThumbnail(ctx context.Context, source, target string) error {
 }
 
 func makeVideoThumbnailWithTool(ctx context.Context, ffmpegPath, source, target string) error {
-	tmp := target + ".tmp.jpg"
+	tmp := target + ".tmp." + id() + ".jpg"
 	defer os.Remove(tmp)
-	cmd := exec.CommandContext(ctx, ffmpegPath, "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", "1", "-i", source, "-frames:v", "1", "-vf", "scale=480:480:force_original_aspect_ratio=decrease", "-q:v", "4", "-y", tmp)
+	cmd := exec.CommandContext(ctx, ffmpegPath,
+		"-nostdin", "-hide_banner", "-loglevel", "error",
+		"-noaccurate_seek", "-ss", "1", "-i", source,
+		"-threads", "1", "-frames:v", "1",
+		"-vf", "scale=480:480:force_original_aspect_ratio=decrease",
+		"-q:v", "4", "-y", tmp)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		detail := strings.TrimSpace(string(output))
@@ -1410,12 +2262,24 @@ func makeVideoThumbnailWithTool(ctx context.Context, ffmpegPath, source, target 
 }
 
 func findMediaTool(name string) (string, error) {
+	envName := "NAS_PHOTO_" + strings.ToUpper(name)
+	envVal := strings.TrimSpace(os.Getenv(envName))
+	cacheKey := name + "\x00" + envVal + "\x00" + os.Getenv("PATH")
+	if cached, ok := mediaToolCache.Load(cacheKey); ok {
+		e := cached.(mediaToolCacheEntry)
+		return e.path, e.err
+	}
+	path, err := resolveMediaTool(name, envName, envVal)
+	mediaToolCache.Store(cacheKey, mediaToolCacheEntry{path: path, err: err})
+	return path, err
+}
+
+func resolveMediaTool(name, envName, configured string) (string, error) {
 	executable := name
 	if runtime.GOOS == "windows" {
 		executable += ".exe"
 	}
-	envName := "NAS_PHOTO_" + strings.ToUpper(name)
-	if configured := strings.TrimSpace(os.Getenv(envName)); configured != "" {
+	if configured != "" {
 		if info, err := os.Stat(configured); err == nil && !info.IsDir() {
 			return configured, nil
 		}
@@ -1445,18 +2309,17 @@ func findMediaTool(name string) (string, error) {
 	return "", fmt.Errorf("%s was not found; install FFmpeg, place %s next to NAS-PHOTO, or set %s", executable, executable, envName)
 }
 func (a *app) neighbors(w http.ResponseWriter, r *http.Request, current string) {
-	a.scanMu.Lock()
-	items := append([]Item(nil), a.items...)
-	a.scanMu.Unlock()
-	sortItems(items, r.URL.Query().Get("sort"), r.URL.Query().Get("order"), r.URL.Query().Get("seed"), r.URL.Query().Get("subsort"))
-	for i, x := range items {
-		if x.ID == current {
+	q := r.URL.Query()
+	snap := a.snapshot()
+	indices := snap.getSortedIndices("", "", q.Get("sort"), q.Get("order"), q.Get("subsort"), q.Get("seed"))
+	for i, idx := range indices {
+		if snap.Items[idx].ID == current {
 			v := map[string]any{}
 			if i > 0 {
-				v["previous"] = items[i-1]
+				v["previous"] = snap.Items[indices[i-1]]
 			}
-			if i+1 < len(items) {
-				v["next"] = items[i+1]
+			if i+1 < len(indices) {
+				v["next"] = snap.Items[indices[i+1]]
 			}
 			jsonOut(w, v)
 			return
@@ -1469,8 +2332,13 @@ func (a *app) settings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.st.mu.RLock()
-	defer a.st.mu.RUnlock()
-	jsonOut(w, map[string]any{"shortcuts": a.st.Shortcuts, "roots": append([]Root{}, a.st.Roots...)})
+	shortcuts := make(map[string]string, len(a.st.Shortcuts))
+	for k, v := range a.st.Shortcuts {
+		shortcuts[k] = v
+	}
+	roots := append([]Root{}, a.st.Roots...)
+	a.st.mu.RUnlock()
+	jsonOut(w, map[string]any{"shortcuts": shortcuts, "roots": roots})
 }
 
 func (a *app) settingsRoots(w http.ResponseWriter, r *http.Request) {
@@ -1489,12 +2357,12 @@ func (a *app) settingsRoots(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.libraryMu.Lock()
-	defer a.libraryMu.Unlock()
 	a.st.mu.RLock()
 	existing := append([]Root(nil), a.st.Roots...)
 	a.st.mu.RUnlock()
 	roots, err := a.validRootsPreserving(payload.Paths, existing)
 	if err != nil {
+		a.libraryMu.Unlock()
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -1505,6 +2373,7 @@ func (a *app) settingsRoots(w http.ResponseWriter, r *http.Request) {
 		a.st.Roots = existing
 	}
 	a.st.mu.Unlock()
+	a.libraryMu.Unlock()
 	if err != nil {
 		http.Error(w, "設定を保存できませんでした。", http.StatusInternalServerError)
 		return
@@ -1560,9 +2429,9 @@ func (a *app) reset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.st.mu.RLock()
-	ok := verify(a.st.Password, x.Password)
+	encoded := a.st.Password
 	a.st.mu.RUnlock()
-	if !ok {
+	if !verify(encoded, x.Password) {
 		http.Error(w, "invalid password", 401)
 		return
 	}
@@ -1576,7 +2445,9 @@ func (a *app) reset(w http.ResponseWriter, r *http.Request) {
 	a.items = nil
 	a.duplicateGroups = nil
 	a.scanErrors = nil
+	a.publishSnapshotLocked()
 	a.scanMu.Unlock()
+	a.getThumbCache().Clear()
 	_ = replaceIndexedItems(a.db, nil)
 	_ = clearStagedScans(a.db)
 	_, _ = a.db.Exec(`DELETE FROM content_hashes`)

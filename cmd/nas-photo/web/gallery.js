@@ -1,4 +1,61 @@
-async function showGallery() {
+function rebuildItemIndex() {
+  const indexMap = state.itemIndexById instanceof Map ? state.itemIndexById : (state.itemIndexById = new Map());
+  indexMap.clear();
+  for (let i = 0; i < state.items.length; i += 1) {
+    indexMap.set(state.items[i].id, i);
+  }
+  return indexMap;
+}
+
+function appendItemIndex(startIndex) {
+  const indexMap = state.itemIndexById instanceof Map ? state.itemIndexById : (state.itemIndexById = new Map());
+  for (let i = startIndex; i < state.items.length; i += 1) {
+    indexMap.set(state.items[i].id, i);
+  }
+  return indexMap;
+}
+
+function ensureItemIndex() {
+  if (!(state.itemIndexById instanceof Map) || state.itemIndexById.size !== state.items.length) {
+    return rebuildItemIndex();
+  }
+  return state.itemIndexById;
+}
+
+function invalidateGalleryTopCache() {
+  if (state.galleryRiverGeometry) state.galleryRiverGeometry.galleryTop = null;
+}
+
+function getGalleryRiverMetrics(gallery, className) {
+  const key = `${className}:${window.innerWidth <= 767 ? 'm' : 'd'}`;
+  if (state.galleryStyleCache?.key === key) return state.galleryStyleCache;
+  const style = getComputedStyle(gallery);
+  const metrics = {
+    key,
+    paddingLeft: parseFloat(style.paddingLeft) || 0,
+    paddingRight: parseFloat(style.paddingRight) || 0,
+    paddingTop: parseFloat(style.paddingTop) || 0,
+    gap: parseFloat(style.getPropertyValue('--river-gap')) || 0,
+    targetHeight: parseFloat(style.getPropertyValue('--river-target-height')) || 180
+  };
+  state.galleryStyleCache = metrics;
+  return metrics;
+}
+
+function cancelPendingImages(node) {
+  if (!node || node.nodeType !== 1) return;
+  if (node.tagName === 'IMG') {
+    if (!node.complete || !node.naturalWidth) node.removeAttribute('src');
+    return;
+  }
+  const images = node.querySelectorAll('img');
+  for (let i = 0; i < images.length; i += 1) {
+    const img = images[i];
+    if (!img.complete || !img.naturalWidth) img.removeAttribute('src');
+  }
+}
+
+async function showGallery({seeded = false, initialViewState = null} = {}) {
   if ($('#gallery')) {
     updateGalleryLabels();
     updateGalleryItems();
@@ -16,11 +73,15 @@ async function showGallery() {
   state.galleryRenderFrame = 0;
   state.galleryRiverGeometry = null;
   state.galleryRiverRange = null;
+  state.galleryStyleCache = null;
   cancelGalleryScroll();
   state.galleryQuery = queryString();
   document.body.classList.remove('viewer-open');
-  state.items = [];
-  state.nextOffset = 0;
+  if (!seeded) {
+    state.items = [];
+    state.nextOffset = 0;
+  }
+  rebuildItemIndex();
   state.pageLoadRequest = null;
   app.innerHTML = `<m3e-linear-progress-indicator class="progress" variant="wavy" mode="indeterminate" aria-label="${t('loading')}" hidden></m3e-linear-progress-indicator>
     <p class="notice job-status" id="job-status" hidden></p>
@@ -37,6 +98,23 @@ async function showGallery() {
     <div class="selection-summary" id="selection-summary"></div>
     <main class="gallery ${state.layout} size-${state.size}" id="gallery"><p class="empty">${t('loading')}</p></main>`;
   connectGalleryShell();
+  if (seeded) {
+    const scrollY = Math.max(0, Number(initialViewState?.galleryScrollY) || 0);
+    if (initialViewState?.media && findItem(initialViewState.media)) {
+      openViewer(initialViewState.media);
+      state.viewerScrollY = scrollY;
+      restoreViewerZoom(initialViewState);
+      restoreViewerVideo(initialViewState);
+      document.documentElement.classList.remove('embedded-opening-viewer');
+      updateGalleryItems();
+    } else {
+      updateGalleryItems();
+      if (scrollY) window.scrollTo(0, scrollY);
+    }
+    if (state.nextOffset >= 0) void loadRemainingPages(token);
+    monitorScan(token);
+    return;
+  }
   try {
     await loadPage(0, token);
     void loadRemainingPages(token);
@@ -63,6 +141,7 @@ async function refreshGalleryItems({broadcast = false} = {}) {
     const previousItems = state.items;
     state.galleryQuery = request.query;
     state.items = page.items || [];
+    rebuildItemIndex();
     state.total = page.total || 0;
     state.nextOffset = -1;
     state.pageLoadRequest = null;
@@ -76,6 +155,7 @@ async function refreshGalleryItems({broadcast = false} = {}) {
     if (status && $('#gallery') === gallery) {
       status.hidden = false;
       status.textContent = reason.message;
+      invalidateGalleryTopCache();
     }
     throw reason;
   } finally {
@@ -89,7 +169,15 @@ async function loadPage(offset, token = state.galleryToken) {
   const page = await api(`/api/media?${params}`);
   if (token !== state.galleryToken) return;
   const previousItems = state.items;
-  state.items = offset === 0 ? (page.items || []) : state.items.concat(page.items || []);
+  const incoming = page.items || [];
+  if (offset === 0) {
+    state.items = incoming.slice();
+    rebuildItemIndex();
+  } else if (incoming.length) {
+    const startIndex = state.items.length;
+    state.items.push(...incoming);
+    appendItemIndex(startIndex);
+  }
   state.total = page.total || 0;
   state.nextOffset = page.nextOffset;
   updateGalleryItems();
@@ -182,17 +270,19 @@ function updateGalleryItems(preserveAnchor = true) {
   state.galleryObserver = null;
   state.galleryRiverGeometry = null;
   state.galleryRiverRange = null;
-  const ids = new Set(state.items.map(item => item.id));
+  const ids = ensureItemIndex();
   const position = captureGalleryPosition(gallery, ids);
   if (!preserveAnchor) position.anchor = null;
   const existingTiles = new Map([...gallery.querySelectorAll('.tile')].map(tile => [tile.dataset.id, tile]));
   let geometryChanged = Boolean(state.galleryLayoutFrame);
-  const tiles = state.items.map(item => {
+  const newTiles = [];
+  const tiles = state.items.map((item, index) => {
     let tile = existingTiles.get(item.id);
     if (!tile || tile.dataset.kind !== item.kind) {
       const template = document.createElement('template');
-      template.innerHTML = tileHTML(item).trim();
+      template.innerHTML = tileHTML(item, index < 16).trim();
       tile = template.content.firstElementChild;
+      newTiles.push(tile);
       geometryChanged = true;
     } else {
       if (tile.getAttribute('aria-label') !== item.name) tile.setAttribute('aria-label', item.name);
@@ -234,7 +324,7 @@ function updateGalleryItems(preserveAnchor = true) {
     reconcileGalleryChildren(gallery, tiles);
   }
   $$(':scope > .error', gallery).forEach(error => error.remove());
-  bindGalleryThumbnails(gallery);
+  bindGalleryThumbnails(gallery, newTiles);
   restoreGalleryPosition(position);
   updateGallerySummary();
 }
@@ -274,11 +364,12 @@ function galleryAspectRatio(item) {
     ? Number(item.width) / Number(item.height) : 4 / 3);
 }
 
-function tileHTML(item) {
+function tileHTML(item, highPriority = false) {
   const thumb = mediaThumbnailURL(item);
+  const priorityAttr = highPriority ? ' fetchpriority="high"' : '';
   return `<button class="tile" draggable="true" data-id="${item.id}" data-kind="${item.kind}" data-aspect-ratio="${galleryAspectRatio(item)}" data-content-version="${escapeHTML(mediaContentVersion(item))}" data-thumbnail-source="${escapeHTML(thumb)}" aria-label="${escapeHTML(item.name)}" data-tooltip="${t('mediaTip')}">
     <span class="thumb-fallback"></span>
-    <img src="${escapeHTML(thumb)}" draggable="false" loading="lazy" decoding="async" alt="">
+    <img src="${escapeHTML(thumb)}" draggable="false" loading="${highPriority ? 'eager' : 'lazy'}" decoding="async"${priorityAttr} alt="">
     ${item.kind === 'video' ? '<span class="play-mark" aria-hidden="true"><m3e-icon name="play_arrow"></m3e-icon></span>' : ''}
   </button>`;
 }
@@ -312,34 +403,94 @@ function replaceGalleryThumbnail(tile, source) {
     delete image.dataset.thumbnailPending;
     image.style.removeProperty('opacity');
     if (current.isConnected) current.replaceWith(image);
-    bindGalleryThumbnails(tile);
+    updateThumbnailAspectRatio(image);
   };
   image.onerror = discard;
   image.src = source;
   tile.append(image);
 }
 
-function bindGalleryThumbnails(gallery) {
-  $$('img:not([data-ratio-bound]):not([data-thumbnail-pending])', gallery).forEach(image => {
-    image.dataset.ratioBound = '1';
-    const tile = image.closest('.tile');
-    const updateRatio = () => {
-      if (!image.naturalWidth || !image.naturalHeight || $('img[data-thumbnail-pending]', tile)) return;
-      const ratio = image.naturalWidth / image.naturalHeight;
-      state.aspectRatios.set(tile.dataset.id, ratio);
-      state.aspectRatioVersions.set(tile.dataset.id, tile.dataset.contentVersion);
-      if (tile.dataset.kind !== 'video' && Math.abs(Number(tile.dataset.aspectRatio) - ratio) > 0.001) {
-        tile.dataset.aspectRatio = String(ratio);
-        scheduleRiverLayout();
-      }
-    };
-    image.addEventListener('load', updateRatio, {once: true});
-    image.addEventListener('error', () => {
-      image.remove();
-      if (!$('img[data-thumbnail-pending]', tile)) tile.dataset.thumbnailSource = '';
-    }, {once: true});
-    if (image.complete) updateRatio();
-  });
+function updateThumbnailAspectRatio(image) {
+  if (!image || image.dataset.thumbnailPending) return;
+  const tile = image.closest('.tile');
+  if (!tile || !image.naturalWidth || !image.naturalHeight || $('img[data-thumbnail-pending]', tile)) return;
+  const ratio = image.naturalWidth / image.naturalHeight;
+  state.aspectRatios.set(tile.dataset.id, ratio);
+  state.aspectRatioVersions.set(tile.dataset.id, tile.dataset.contentVersion);
+  if (tile.dataset.kind !== 'video' && Math.abs(Number(tile.dataset.aspectRatio) - ratio) > 0.001) {
+    tile.dataset.aspectRatio = String(ratio);
+    scheduleRiverLayout();
+  }
+}
+
+function handleGalleryThumbnailLoad(event) {
+  const image = event.target;
+  if (!image || image.tagName !== 'IMG' || image.dataset.thumbnailPending) return;
+  updateThumbnailAspectRatio(image);
+}
+
+function handleGalleryThumbnailError(event) {
+  const image = event.target;
+  if (!image || image.tagName !== 'IMG' || image.dataset.thumbnailPending) return;
+  if (!image.hasAttribute('src')) return;
+  const tile = image.closest('.tile');
+  image.remove();
+  if (tile && !$('img[data-thumbnail-pending]', tile)) tile.dataset.thumbnailSource = '';
+}
+
+let hoverPrefetchTimer = 0;
+let hoverPrefetchId = '';
+
+function scheduleGalleryHoverPrefetch(event) {
+  if (event.pointerType && event.pointerType !== 'mouse') return;
+  const tile = event.target?.closest?.('.tile[data-kind="image"]');
+  const id = tile?.dataset?.id || '';
+  if (!id || id === hoverPrefetchId) return;
+  clearTimeout(hoverPrefetchTimer);
+  hoverPrefetchId = id;
+  hoverPrefetchTimer = setTimeout(() => {
+    hoverPrefetchTimer = 0;
+    if (typeof preloadFullImage !== 'function' || state.viewer) return;
+    const item = typeof itemById === 'function' ? itemById(id) : state.items.find(entry => entry.id === id);
+    if (item && item.kind === 'image') {
+      void preloadFullImage(item, typeof viewerPreloadGeneration === 'number' ? viewerPreloadGeneration : 0);
+    }
+  }, 100);
+}
+
+function cancelGalleryHoverPrefetch(event) {
+  const tile = event.target?.closest?.('.tile[data-kind="image"]');
+  if (!tile || (event.relatedTarget && tile.contains(event.relatedTarget))) return;
+  if (tile.dataset.id === hoverPrefetchId) {
+    clearTimeout(hoverPrefetchTimer);
+    hoverPrefetchTimer = 0;
+    hoverPrefetchId = '';
+  }
+}
+
+function ensureGalleryThumbnailDelegation(gallery) {
+  if (!gallery || gallery.dataset.thumbDelegated) return;
+  gallery.dataset.thumbDelegated = '1';
+  gallery.addEventListener('load', handleGalleryThumbnailLoad, true);
+  gallery.addEventListener('error', handleGalleryThumbnailError, true);
+  gallery.addEventListener('pointerover', scheduleGalleryHoverPrefetch, true);
+  gallery.addEventListener('pointerout', cancelGalleryHoverPrefetch, true);
+}
+
+function bindGalleryThumbnails(gallery, tiles = null) {
+  if (!gallery) return;
+  if (gallery.id === 'gallery') ensureGalleryThumbnailDelegation(gallery);
+  if (tiles) {
+    for (let i = 0; i < tiles.length; i += 1) {
+      const image = tiles[i].querySelector('img:not([data-thumbnail-pending])');
+      if (image && image.complete) updateThumbnailAspectRatio(image);
+    }
+    return;
+  }
+  const images = gallery.querySelectorAll('img:not([data-thumbnail-pending])');
+  for (let i = 0; i < images.length; i += 1) {
+    if (images[i].complete) updateThumbnailAspectRatio(images[i]);
+  }
 }
 
 // River geometry is calculated for the complete sorted list, but only rows near
@@ -349,23 +500,28 @@ function updateRiverGallery(preserveAnchor = true) {
   if (!gallery || !window.NasPhotoLayout) return;
   cancelAnimationFrame(state.galleryLayoutFrame);
   state.galleryLayoutFrame = 0;
-  const ids = new Set(state.items.map(item => item.id));
+  const ids = ensureItemIndex();
   const position = captureGalleryPosition(gallery, ids);
   if (!preserveAnchor) position.anchor = null;
 
-  gallery.className = `gallery river size-${state.size}`;
-  const style = getComputedStyle(gallery);
-  const width = Math.max(1, gallery.clientWidth -
-    (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0));
-  const gap = parseFloat(style.getPropertyValue('--river-gap')) || 0;
-  const targetHeight = parseFloat(style.getPropertyValue('--river-target-height')) || 180;
-  const rows = window.NasPhotoLayout.computeJustifiedRows(
-    state.items.map(galleryAspectRatio), width, targetHeight, gap);
+  const className = `gallery river size-${state.size}`;
+  if (gallery.className !== className) gallery.className = className;
+  const metrics = getGalleryRiverMetrics(gallery, className);
+  const clientWidth = gallery.clientWidth;
+  const width = Math.max(1, clientWidth - metrics.paddingLeft - metrics.paddingRight);
+  const gap = metrics.gap;
+  const targetHeight = metrics.targetHeight;
+  const itemCount = state.items.length;
+  const ratios = new Array(itemCount);
+  for (let i = 0; i < itemCount; i += 1) ratios[i] = galleryAspectRatio(state.items[i]);
+  const rows = window.NasPhotoLayout.computeJustifiedRows(ratios, width, targetHeight, gap);
   const totalHeight = window.NasPhotoLayout.positionJustifiedRows(rows, gap);
+  const galleryRectTop = gallery.getBoundingClientRect().top + window.scrollY;
   state.galleryRiverGeometry = {
-    rows, totalHeight, gap, paddingTop: parseFloat(style.paddingTop) || 0
+    rows, totalHeight, gap, paddingTop: metrics.paddingTop,
+    galleryTop: galleryRectTop + metrics.paddingTop
   };
-  state.galleryMeasuredWidth = gallery.clientWidth;
+  state.galleryMeasuredWidth = clientWidth;
   state.galleryRiverVersion++;
   state.galleryRiverRange = null;
 
@@ -382,11 +538,10 @@ function updateRiverGallery(preserveAnchor = true) {
     // This also works when that photo is removed from the DOM by virtualization.
     if (position.anchor) {
       const id = position.anchor.tile.dataset.id;
-      const index = state.items.findIndex(item => item.id === id);
+      const index = ids.has(id) ? ids.get(id) : state.items.findIndex(item => item.id === id);
       const row = window.NasPhotoLayout.justifiedRowForItem(rows, index);
       if (row) {
-        const galleryTop = gallery.getBoundingClientRect().top + window.scrollY;
-        const scrollY = Math.max(0, galleryTop + state.galleryRiverGeometry.paddingTop +
+        const scrollY = Math.max(0, state.galleryRiverGeometry.galleryTop +
           row.top - position.anchor.offset);
         if (document.body.classList.contains('viewer-open')) {
           if (Math.abs(state.viewerScrollY - scrollY) > 0.5) {
@@ -411,6 +566,7 @@ function updateRiverGallery(preserveAnchor = true) {
   if (!state.galleryObserver && 'ResizeObserver' in window) {
     state.galleryObserver = new ResizeObserver(() => {
       if (!gallery.isConnected || state.layout !== 'river') return;
+      invalidateGalleryTopCache();
       if (Math.abs(gallery.clientWidth - state.galleryMeasuredWidth) < 0.5) return;
       scheduleRiverLayout();
     });
@@ -440,13 +596,17 @@ function renderVisibleRiverRows(force = false) {
   const geometry = state.galleryRiverGeometry;
   if (!gallery || !geometry?.rows.length || state.layout !== 'river') return;
   const {rows, gap, totalHeight, paddingTop} = geometry;
-  const galleryTop = gallery.getBoundingClientRect().top + window.scrollY + paddingTop;
+  if (geometry.galleryTop === null || geometry.galleryTop === undefined) {
+    geometry.galleryTop = gallery.getBoundingClientRect().top + window.scrollY + paddingTop;
+  }
+  const galleryTop = geometry.galleryTop;
   const scrollY = document.body.classList.contains('viewer-open')
     ? state.viewerScrollY : window.scrollY;
+  const viewportTop = scrollY - galleryTop;
+  const viewportBottom = viewportTop + window.innerHeight;
   const overscan = Math.max(window.innerHeight * 1.5, 700);
   const range = window.NasPhotoLayout.visibleJustifiedRows(
-    rows, scrollY - galleryTop - overscan,
-    scrollY - galleryTop + window.innerHeight + overscan);
+    rows, viewportTop - overscan, viewportBottom + overscan);
   if (!force && state.galleryRiverRange?.start === range.start &&
       state.galleryRiverRange?.end === range.end &&
       state.galleryRiverRange?.version === state.galleryRiverVersion) return;
@@ -457,6 +617,7 @@ function renderVisibleRiverRows(force = false) {
   const existingTiles = new Map(
     [...gallery.querySelectorAll('.tile')].map(tile => [tile.dataset.id, tile]));
   const desired = [];
+  const newTiles = [];
 
   if (range.start > 0) {
     const spacer = gallery.querySelector(':scope > .river-spacer-start') ||
@@ -469,6 +630,7 @@ function renderVisibleRiverRows(force = false) {
 
   for (let rowIndex = range.start; rowIndex < range.end; rowIndex++) {
     const row = rows[rowIndex];
+    const inViewport = row.bottom > viewportTop && row.top < viewportBottom;
     const element = previousRows.get(rowIndex) || document.createElement('div');
     element.className = `river-row${row.justified ? ' justified' : ''}`;
     element.dataset.riverIndex = String(rowIndex);
@@ -478,10 +640,13 @@ function renderVisibleRiverRows(force = false) {
     for (let index = row.start; index < row.end; index++) {
       const item = state.items[index];
       let tile = existingTiles.get(item.id);
+      if (tile) existingTiles.delete(item.id);
       if (!tile || tile.dataset.kind !== item.kind) {
+        if (tile) cancelPendingImages(tile);
         const template = document.createElement('template');
-        template.innerHTML = tileHTML(item).trim();
+        template.innerHTML = tileHTML(item, inViewport).trim();
         tile = template.content.firstElementChild;
+        newTiles.push(tile);
       } else {
         if (tile.getAttribute('aria-label') !== item.name) tile.setAttribute('aria-label', item.name);
         if (tile.dataset.tooltip !== t('mediaTip')) tile.dataset.tooltip = t('mediaTip');
@@ -513,8 +678,9 @@ function renderVisibleRiverRows(force = false) {
     desired.push(spacer);
   }
   reconcileGalleryChildren(gallery, desired);
+  for (const evicted of existingTiles.values()) cancelPendingImages(evicted);
   state.galleryRiverRange = {...range, version: state.galleryRiverVersion};
-  bindGalleryThumbnails(gallery);
+  bindGalleryThumbnails(gallery, newTiles);
 }
 
 const GALLERY_SCROLL_SPEED_PX_PER_SEC = 1400;
@@ -645,10 +811,13 @@ window.addEventListener('resize', () => {
 function connectGalleryShell() {
   bindToolbarGroup($('.top-toolbar'));
   const gallery = $('#gallery');
-  if (gallery) gallery.onclick = event => {
-    const tile = event.target.closest('.tile');
-    if (tile && gallery.contains(tile)) openViewerFromTile(tile);
-  };
+  if (gallery) {
+    ensureGalleryThumbnailDelegation(gallery);
+    gallery.onclick = event => {
+      const tile = event.target.closest('.tile');
+      if (tile && gallery.contains(tile)) openViewerFromTile(tile);
+    };
+  }
   bindToolbarMenu($('#sort-menu'), (anchor, pinned) => showSortDialog(anchor, pinned));
   bindToolbarMenu($('#view-menu'), (anchor, pinned) => optionDialog(t('view'), [
     [t('display'), 'layout', [[t('square'), 'square'], [t('river'), 'river']]],
@@ -687,6 +856,7 @@ function connectGalleryShell() {
         await api('/api/thumbnails/cleanup', {method: 'POST'});
         status.hidden = false;
         status.textContent = t('thumbnailCleanupWorking');
+        invalidateGalleryTopCache();
         monitorScan(state.galleryToken, false, false, true);
         return;
       }
@@ -694,10 +864,12 @@ function connectGalleryShell() {
       if (value === 'regenerate-thumbnails') await api('/api/thumbnails/regenerate', {method: 'POST'});
       status.hidden = false;
       status.textContent = t('thumbnailWorking');
+      invalidateGalleryTopCache();
       monitorScan(state.galleryToken, false, true);
     } catch (reason) {
       status.hidden = false;
       status.textContent = reason.message;
+      invalidateGalleryTopCache();
     }
   }, anchor, pinned));
   bindToolbarMenu($('#settings'), (anchor, pinned) => openSettingsDialog(anchor, pinned));
@@ -725,7 +897,10 @@ async function monitorScan(token, observedRunning = false, observedThumbnailing 
     const cleanupPercent = progress.thumbnailCleanupTotal > 0
       ? Math.round(progress.thumbnailCleanupDone * 100 / progress.thumbnailCleanupTotal)
       : 0;
-    bar.hidden = !working;
+    if (bar.hidden !== !working) {
+      bar.hidden = !working;
+      invalidateGalleryTopCache();
+    }
     const indeterminate = (scanning && (!progress.scanning || !progress.total)) || (progress.thumbnailCleaning && !progress.thumbnailCleanupTotal);
     bar.mode = indeterminate ? 'indeterminate' : 'determinate';
     bar.max = 100;
@@ -774,6 +949,7 @@ function showThumbnailCleanupResult(progress) {
   const errors = Number(progress.thumbnailCleanupErrors) || 0;
   const detail = (progress.thumbnailCleanupErrorDetails || [])[0];
   status.hidden = false;
+  invalidateGalleryTopCache();
   if (errors) {
     status.textContent = state.language === 'ja'
       ? `${total}件を確認し、${removed}件を削除、${errors}件の削除に失敗しました。${detail ? ` ${detail}` : ''}`
@@ -794,6 +970,7 @@ function showThumbnailResult(progress) {
   const succeeded = Math.max(0, done - errors);
   const detail = (progress.thumbnailErrorDetails || [])[0];
   status.hidden = false;
+  invalidateGalleryTopCache();
   if (errors) {
     status.textContent = state.language === 'ja'
       ? `${total}件中${succeeded}件を生成、${errors}件失敗しました。${detail ? ` ${detail}` : ''}`

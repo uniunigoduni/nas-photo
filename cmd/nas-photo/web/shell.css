@@ -88,6 +88,7 @@
   position: sticky;
   top: 0;
   z-index: 10;
+  contain: layout style;
   padding: .5rem max(.5rem, env(safe-area-inset-right)) .35rem max(.5rem, env(safe-area-inset-left));
   background: color-mix(in srgb, var(--nas-color-surface, #0b1020) 88%, transparent);
   backdrop-filter: blur(16px);
