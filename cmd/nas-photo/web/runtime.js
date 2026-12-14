@@ -1,40 +1,89 @@
+let sharedTooltipEl = null;
+let sharedTooltipTarget = null;
+let sharedTooltipTimer = 0;
+let tooltipDelegationInstalled = false;
+
+function ensureSharedTooltip() {
+  if (sharedTooltipEl?.isConnected) return sharedTooltipEl;
+  const tooltip = document.createElement('m3e-tooltip');
+  tooltip.dataset.nasPhotoTooltip = 'true';
+  tooltip.showDelay = 500;
+  tooltip.position = 'above';
+  document.body.append(tooltip);
+  sharedTooltipEl = tooltip;
+  return tooltip;
+}
+
 function hideTooltip() {
-  $$('m3e-tooltip[data-nas-photo-tooltip]', document).forEach(tooltip => tooltip.hide?.());
+  if (sharedTooltipTimer) {
+    clearTimeout(sharedTooltipTimer);
+    sharedTooltipTimer = 0;
+  }
+  sharedTooltipTarget = null;
+  sharedTooltipEl?.hide?.();
 }
 
 function shortcutLabel(code) {
   const labels = {Space: 'Space', Escape: 'Esc', ArrowLeft: '←', ArrowRight: '→', ArrowUp: '↑', ArrowDown: '↓'};
   return labels[code] || String(code || '').replace(/^Key/, '').replace(/^Digit/, '');
 }
-function installTooltipSystem() {
-  $$('m3e-tooltip[data-nas-photo-tooltip]', document).forEach(tooltip => {
-    if (!document.getElementById(tooltip.getAttribute('for'))) tooltip.remove();
-  });
-  $$('[data-tooltip]').forEach(button => {
-    if (button.dataset.m3eTooltipAttached) return;
-    if (!button.id) button.id = `tooltip-target-${++tooltipSerial}`;
-    const tooltip = document.createElement('m3e-tooltip');
-    tooltip.dataset.nasPhotoTooltip = 'true';
-    tooltip.setAttribute('for', button.id);
-    // M3E defaults to zero delay. Restore a deliberate hover pause for
-    // ordinary tooltips; toolbar menus remain immediate and separate.
-    tooltip.showDelay = 500;
-    tooltip.position = 'above';
-    const shortcutCode = button.dataset.shortcutAction ? state.shortcuts[button.dataset.shortcutAction] : button.dataset.shortcutLabel;
-    const description = button.dataset.tooltip || button.getAttribute('aria-label') || button.textContent.replace(/\s+/g, ' ').trim();
-    tooltip.textContent = shortcutCode ? `${description} (${t('tooltipShortcut')}: ${shortcutLabel(shortcutCode)})` : description;
-    document.body.append(tooltip);
-    button.dataset.m3eTooltipAttached = 'true';
-  });
+
+function tooltipTextForTarget(target) {
+  const shortcutCode = target.dataset.shortcutAction ? state.shortcuts[target.dataset.shortcutAction] : target.dataset.shortcutLabel;
+  const description = target.dataset.tooltip || target.getAttribute('aria-label') || target.textContent.replace(/\s+/g, ' ').trim();
+  if (!description) return '';
+  return shortcutCode ? `${description} (${t('tooltipShortcut')}: ${shortcutLabel(shortcutCode)})` : description;
 }
 
-let tooltipSyncFrame = 0;
-function scheduleTooltipSystem() {
-  if (tooltipSyncFrame) return;
-  tooltipSyncFrame = requestAnimationFrame(() => {
-    tooltipSyncFrame = 0;
-    installTooltipSystem();
-  });
+function scheduleSharedTooltip(target) {
+  if (!target?.isConnected || !target.hasAttribute('data-tooltip')) return;
+  if (sharedTooltipTarget === target && (sharedTooltipTimer || sharedTooltipEl?.matches?.(':popover-open'))) return;
+  hideTooltip();
+  const text = tooltipTextForTarget(target);
+  if (!text) return;
+  sharedTooltipTarget = target;
+  sharedTooltipTimer = setTimeout(() => {
+    sharedTooltipTimer = 0;
+    if (sharedTooltipTarget !== target || !target.isConnected || !target.hasAttribute('data-tooltip')) return;
+    const tooltip = ensureSharedTooltip();
+    tooltip.textContent = tooltipTextForTarget(target);
+    if (!tooltip.textContent) return;
+    tooltip.showFor?.(target);
+  }, 500);
+}
+
+function installTooltipSystem() {
+  if (tooltipDelegationInstalled) return;
+  tooltipDelegationInstalled = true;
+  if (!sharedTooltipEl?.isConnected) {
+    const tooltip = document.createElement('m3e-tooltip');
+    tooltip.dataset.nasPhotoTooltip = 'true';
+    tooltip.showDelay = 500;
+    tooltip.position = 'above';
+    document.body.append(tooltip);
+    sharedTooltipEl = tooltip;
+  }
+  document.addEventListener('pointerover', event => {
+    if (event.pointerType === 'touch') return;
+    const target = event.target?.closest?.('[data-tooltip]');
+    if (!target) return;
+    scheduleSharedTooltip(target);
+  }, true);
+  document.addEventListener('focusin', event => {
+    const target = event.target?.closest?.('[data-tooltip]');
+    if (!target) return;
+    scheduleSharedTooltip(target);
+  }, true);
+  document.addEventListener('pointerout', event => {
+    if (!sharedTooltipTarget) return;
+    if (event.relatedTarget && sharedTooltipTarget.contains(event.relatedTarget)) return;
+    hideTooltip();
+  }, true);
+  document.addEventListener('focusout', () => {
+    if (sharedTooltipTarget) hideTooltip();
+  }, true);
+  document.addEventListener('pointerdown', hideTooltip, true);
+  window.addEventListener('scroll', hideTooltip, {passive: true, capture: true});
 }
 
 function hasBlockingDialogOpen() {
@@ -264,7 +313,6 @@ window.addEventListener('storage', event => {
 });
 
 installTooltipSystem();
-new MutationObserver(scheduleTooltipSystem).observe(app, {childList: true, subtree: true});
 boot().catch(reason => {
   app.innerHTML = `<main class="page"><section class="card"><h1>NAS-PHOTO</h1>
     <p class="error">${t('bootError')}: ${escapeHTML(reason.message)}</p>

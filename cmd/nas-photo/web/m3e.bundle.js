@@ -467,6 +467,11 @@
         this._timer = 0;
       }
     }
+    showFor(target) {
+      if (!target?.isConnected || !this.isConnected) return;
+      this._target = target;
+      this._show();
+    }
     _show() {
       if (!this.isConnected || !this._target?.isConnected) return;
       try {
