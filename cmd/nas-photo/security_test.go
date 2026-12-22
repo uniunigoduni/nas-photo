@@ -185,10 +185,10 @@ func TestSecurityHeadersPresent(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if got := resp.Header.Get("X-Frame-Options"); got != "DENY" {
-		t.Fatalf("X-Frame-Options = %q, want DENY", got)
+	if got := resp.Header.Get("X-Frame-Options"); got != "SAMEORIGIN" {
+		t.Fatalf("X-Frame-Options = %q, want SAMEORIGIN", got)
 	}
-	if got := resp.Header.Get("Content-Security-Policy"); !strings.Contains(got, "frame-ancestors 'none'") {
-		t.Fatalf("CSP missing frame-ancestors 'none': %q", got)
+	if got := resp.Header.Get("Content-Security-Policy"); !strings.Contains(got, "frame-ancestors 'self'") {
+		t.Fatalf("CSP missing frame-ancestors 'self': %q", got)
 	}
 }
